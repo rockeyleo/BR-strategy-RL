@@ -1,0 +1,14 @@
+# 只桥真正需要的两个话题。
+# 注意：/clock 故意不桥 —— gz 每个物理步（1 ms）发一次时钟，桥到 ROS 是
+# 1000 Hz 的量，会把 DDS 和所有节点拖慢；本框架不需要仿真时间。
+- ros_topic_name: "/odom"
+  gz_topic_name: "/odom"
+  ros_type_name: "nav_msgs/msg/Odometry"
+  gz_type_name: "gz.msgs.Odometry"
+  direction: GZ_TO_ROS
+
+- ros_topic_name: "/cmd_vel"
+  gz_topic_name: "/cmd_vel"
+  ros_type_name: "geometry_msgs/msg/Twist"
+  gz_type_name: "gz.msgs.Twist"
+  direction: ROS_TO_GZ

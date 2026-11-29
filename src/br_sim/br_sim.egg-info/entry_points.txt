@@ -1,0 +1,5 @@
+[console_scripts]
+decision = br_sim.decision:main
+executor = br_sim.executor:main
+perception = br_sim.perception:main
+tr_actor = br_sim.tr_actor:main
