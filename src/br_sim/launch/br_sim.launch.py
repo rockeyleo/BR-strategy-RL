@@ -51,6 +51,11 @@ def generate_launch_description():
     blue_performance_min = LaunchConfiguration("blue_performance_min")
     blue_performance_max = LaunchConfiguration("blue_performance_max")
     blue_stairs_probability = LaunchConfiguration("blue_stairs_probability")
+    blue_profile = LaunchConfiguration("blue_profile")
+    blue_profile_file = LaunchConfiguration("blue_profile_file")
+    horizon = LaunchConfiguration("horizon")
+    model_path = LaunchConfiguration("model_path")
+    value_alpha = LaunchConfiguration("value_alpha")
 
     args = [
         DeclareLaunchArgument("gui", default_value="true"),
@@ -76,6 +81,13 @@ def generate_launch_description():
         DeclareLaunchArgument("blue_performance_min", default_value="0.60"),
         DeclareLaunchArgument("blue_performance_max", default_value="1.50"),
         DeclareLaunchArgument("blue_stairs_probability", default_value="0.0"),
+        DeclareLaunchArgument("blue_profile", default_value="balanced_L2"),
+        DeclareLaunchArgument("blue_profile_file", default_value=""),
+        DeclareLaunchArgument("horizon", default_value="180.0"),
+        DeclareLaunchArgument(
+            "model_path",
+            default_value=os.environ.get("NUWA_VALUE_WEIGHTS", "")),
+        DeclareLaunchArgument("value_alpha", default_value="0.5"),
         DeclareLaunchArgument(
             "lessons_path",
             default_value=os.path.expanduser("~/.ros/br_lessons.json")),
@@ -139,6 +151,8 @@ def generate_launch_description():
             Node(package="br_sim", executable="decision",
                  parameters=robot + [{"backend": backend},
                                      {"lessons_path": lessons},
+                                     {"model_path": model_path},
+                                     {"value_alpha": value_alpha},
                                      {"laya_device": LaunchConfiguration(
                                          "laya_device")}],
                  output="screen"),
@@ -149,7 +163,10 @@ def generate_launch_description():
                              {"performance_min": blue_performance_min},
                              {"performance_max": blue_performance_max},
                              {"stairs_probability":
-                              blue_stairs_probability}],
+                              blue_stairs_probability},
+                             {"profile": blue_profile},
+                             {"profile_file": blue_profile_file},
+                             {"horizon": horizon}],
                  output="screen",
                  condition=IfCondition(PythonExpression([
                      "'", opponent, "' == 'blue'"]))),

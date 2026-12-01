@@ -25,6 +25,8 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from . import layout as L
+from .blue_planner import BluePlanner
+from .blue_profile import load_profile, load_profile_file, profile_summary
 from .gzutil import GzBridge
 from .motion import actor_path_conflict, plan_route, set_dynamic_props
 from .scoring import POINTS
@@ -32,9 +34,9 @@ from .scoring import POINTS
 # 载物中心相对车体中心的高度（第一块），同车第二块再抬高一个塔块。
 TR_CARRY_BASE = 0.58
 BR_CARRY_BASE = 0.55
-# 传递暂存位：位于 TR 释放点与 BR 接料位之间，两台机器人的夹爪都在
-# 0.25 m 内够得到，因此在回放里物料是“被放下、再被取走”，不是瞬移。
-BLUE_STAGE = (3.30, -1.30)
+# 传递暂存位：TR 从释放点把料放下，TR 退回地面后 BR 再到接料位取走。
+# 两台车不会同时进入传递区，物料不是瞬移。
+BLUE_STAGE = (3.55, -1.35)
 # 蓝方 BR 的临时放料位：只在“天空块暂时无处可放”时使用。位置在 BR
 # 车头右侧，不在 TR→BR 的传递线上，也不挡 A*。
 BLUE_PARK = (2.95, -0.95)
@@ -42,6 +44,11 @@ STAGE_Z0 = L.LEVEL_Z["L1"] + L.BLOCK_HALF
 # TR 在暂存位北侧的释放点：车头朝南，夹爪正对暂存位。
 TR_RELEASE = (3.50, -0.85)
 TR_RELEASE_YAW = -math.pi / 2.0
+# TR 卸料后的等待点：回到坡道北端地面，既让开传递区，也顺路去仓库取下一趟。
+TR_HOLD = (3.50, 3.10)
+TR_HOLD_YAW = math.pi / 2.0
+# BR 从坡道/东侧进入接料位前先绕到平台西北角，避免从传递区料堆上压过去。
+BR_APPROACH = (2.62, -0.80)
 # BR 接料位（沿用原布局）与接球位（与 TR 夹爪重合，直接交接）。
 BR_STAGE_STAND = L.BLUE_BR_TRANSFER_STAND
 BR_STONE_STAND = (2.98, -1.37)
@@ -81,6 +88,10 @@ class BlueTeam(Node):
         self.declare_parameter("performance_max", 1.50)
         # 规则规定地面到 L1 只能走坡道；默认关闭阶梯，仅保留参数做对照实验。
         self.declare_parameter("stairs_probability", 0.0)
+        # profile 只描述战略偏好/能力/调度旋钮；时间线由 BluePlanner 在线生成。
+        self.declare_parameter("profile", "")
+        self.declare_parameter("profile_file", "")
+        self.declare_parameter("horizon", 180.0)
 
         seed = int(self.get_parameter("seed").value)
         if seed < 0:
@@ -107,6 +118,30 @@ class BlueTeam(Node):
         stairs_probability = max(0.0, min(
             1.0, float(self.get_parameter("stairs_probability").value)))
         self.stairs_enabled = self.rng.random() < stairs_probability
+
+        profile_raw = str(self.get_parameter("profile").value or "")
+        profile_file = str(self.get_parameter("profile_file").value or "")
+        try:
+            if profile_file:
+                self.profile, self.profile_key = load_profile_file(
+                    profile_file)
+            else:
+                self.profile, self.profile_key = load_profile(profile_raw)
+        except (OSError, ValueError) as exc:
+            self.get_logger().warn(
+                "BLUE profile 无效，回退 balanced_L2：%s" % exc)
+            self.profile, self.profile_key = load_profile("balanced_L2")
+        # 旧参数 attack_bias 仍然按种子决定“执行攻击的果断程度”，
+        # profile 只给基础倾向，两者相乘后作为翻顶/抢顶的有效权重。
+        self.attack_skill = max(
+            0.0, min(1.0, (self.attack_bias + 1.0) / 2.0))
+        self.horizon = max(20.0, float(self.get_parameter("horizon").value))
+        self.phase = "SUPPLY"
+        self.protection_ever = False
+        self.stone_lost = False
+        self.staged = []
+        self.plan_seq = 0
+        self.t0 = time.time()
 
         self.lock = threading.Lock()
         self.tr_pos = [L.BLUE_TR_SPAWN["x"], L.BLUE_TR_SPAWN["y"], 0.18]
@@ -139,10 +174,14 @@ class BlueTeam(Node):
             "br_performance": round(self.br_perf, 4),
             "place_performance": round(self.place_perf, 4),
             "attack_bias": round(self.attack_bias, 4),
+            "attack_skill": round(self.attack_skill, 4),
             "execution_error": round(self.execution_error, 4),
             "stairs_probability": round(stairs_probability, 4),
             "stairs_enabled": self.stairs_enabled,
+            "profile_key": self.profile_key,
+            "profile": profile_summary(self.profile),
         }, ensure_ascii=False))
+        self.planner = BluePlanner(self)
         threading.Thread(target=self._pose_loop, daemon=True).start()
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -159,6 +198,7 @@ class BlueTeam(Node):
             br_anim = [list(v) for v in self.br_anim]
             tr_held = [list(v) for v in self.tr_held]
             br_held = [list(v) for v in self.br_held]
+            staged = [list(v) for v in self.staged]
         items = [
             ["blue_tr", round(tr[0], 4), round(tr[1], 4), round(tr[2], 4),
              round(tr_yaw, 4), 0.0],
@@ -183,6 +223,7 @@ class BlueTeam(Node):
         items.extend(br_anim)
         items.extend(tr_held)
         items.extend(br_held)
+        items.extend(staged)
         return items
 
     def _pose_loop(self):
@@ -242,8 +283,13 @@ class BlueTeam(Node):
             boxes[lvl].append((p[0] - half, p[1] - half,
                                p[0] + half, p[1] + half))
         if which == "tr":
-            # Blue TR remains in the east half. Blue BR may cross for attacks.
+            # 蓝方 TR 只能在地面/坡道，始终限制在本方半场。
             for lvl in boxes:
+                boxes[lvl].append((-5.5, -5.5, 0.36, 5.5))
+        else:
+            # 蓝方 BR 在地面和 L1 只能在专属半场或公共区；L2 全公共，
+            # 允许越过中线去翻红方 L2 塔顶。红方 L1 专属角的塔不能打。
+            for lvl in ("ground", "L1"):
                 boxes[lvl].append((-5.5, -5.5, 0.36, 5.5))
         set_dynamic_props(boxes)
 
@@ -382,6 +428,7 @@ class BlueTeam(Node):
             for lst in (self.tr_anim, self.br_anim,
                         self.tr_held, self.br_held):
                 out.update(v[0] for v in lst)
+            out.update(v[0] for v in self.staged)
         return out
 
     def _unavailable(self):
@@ -468,8 +515,8 @@ class BlueTeam(Node):
             height += 1
         return height, slots
 
-    def _free_pair(self, poses=None):
-        """从本方储存区取一整摞（同一位姿的 2 个塔基/中段）。"""
+    def _free_boxes(self, poses=None, count=2):
+        """从本方储存区取最多 count 个塔基/中段，优先整摞减少取料时间。"""
         poses = poses or self.gz.poses()
         claimed = self._unavailable()
         stacks = {}
@@ -481,18 +528,29 @@ class BlueTeam(Node):
             prefix = name.rsplit("_", 1)[0]
             stacks.setdefault(prefix, []).append((p[2], name))
         groups = [sorted(v) for v in stacks.values() if len(v) == 2]
-        if not groups:
-            return None
+        singles = [v[0] for v in stacks.values() if len(v) == 1]
         self.rng.shuffle(groups)
-        return [name for _z, name in groups[0]]
+        self.rng.shuffle(singles)
+        names = []
+        for group in groups:
+            for _z, name in group:
+                if len(names) >= count:
+                    break
+                names.append(name)
+            if len(names) >= count:
+                break
+        for _z, name in singles:
+            if len(names) >= count:
+                break
+            names.append(name)
+        return names
 
-    def _free_top(self, poses=None):
-        """从地面第一公共区取天空块。
+    def _free_pair(self, poses=None):
+        names = self._free_boxes(poses, 2)
+        return names if len(names) == 2 else None
 
-        天空块是双方共用的：红方 TR 只拿 x∈[-0.72,-0.20] 的西侧两列，
-        蓝方固定拿 x>=0.20 的东侧两列。两侧取料面互不重叠，避免两台 TR
-        抢同一个方块导致位姿在两个写者之间来回跳（看起来像瞬移）。
-        """
+    def _free_tops(self, poses=None, count=1):
+        """从地面第一公共区取最多 count 个天空块。"""
         poses = poses or self.gz.poses()
         claimed = self._unavailable()
         area = L.GROUND_FIRST_PUBLIC
@@ -503,6 +561,10 @@ class BlueTeam(Node):
             and abs(p[0] - area["x"]) <= area["size"] / 2.0 + 0.20
             and abs(p[1] - area["y"]) <= area["size"] / 2.0 + 0.20]
         self.rng.shuffle(names)
+        return names[:max(0, int(count))]
+
+    def _free_top(self, poses=None):
+        names = self._free_tops(poses, 1)
         return names[0] if names else None
 
     def _move_tr_near_top(self, p):
@@ -529,75 +591,136 @@ class BlueTeam(Node):
         return False
 
     # ------------------------------------------------------------- 取料
-    def _pick_for(self, target, need):
-        """need = 'pair'（塔基+中段）或 'top'（天空块）。"""
-        if self.unreachable_until.get(target["id"], 0.0) > time.time():
+    def _pick_items(self, target, boxes=0, tops=0):
+        """按需取 boxes 个塔基/中段 + tops 个天空块；支持混合 trip。
+
+        返回实际取到的物料名。即使中途失败，已取到的物料仍由 TR 持有，
+        调度器会在下一步把它们送出去，不会凭空丢失。
+        """
+        if target is not None and self.unreachable_until.get(
+                target["id"], 0.0) > time.time():
             return None
         poses = self.gz.poses()
-        if need == "pair":
-            names = self._free_pair(poses)
-            if not names:
-                return None
-            roll = 0.0
-            p = poses[names[0]]
-            reached = self._move_actor(
-                "tr", p[0] - 0.70, p[1], "ground", 0.0, self.tr_perf)
-        else:
-            name = self._free_top(poses)
-            if not name:
-                return None
-            names = [name]
-            roll = math.pi       # 蓝面朝上
-            p = poses[name]
-            reached = self._move_tr_near_top(p)
-        if not reached:
-            self.unreachable_until[target["id"]] = time.time() + 8.0
-            self._event("pick_unreachable", item=names[0],
-                        target=target["id"])
+        boxes = max(0, min(3, int(boxes)))
+        tops = max(0, min(3, int(tops)))
+        if boxes + tops <= 0 or boxes + tops > 3:
             return None
-        # 夹爪把料抬到车头（短程插值，不再瞬间出现）。
-        if need == "top":
-            p0 = poses[names[0]]
-            start = [[names[0], p0[0], p0[1], p0[2],
-                      _yaw_from_pose(p0), _roll_from_pose(p0)]]
-        else:
+        box_names = self._free_boxes(poses, boxes) if boxes else []
+        top_names = self._free_tops(poses, tops) if tops else []
+        if len(box_names) < boxes or len(top_names) < tops:
+            return None
+        picked = []
+        # 先取塔基/中段：储存区整摞抓取。
+        if box_names:
+            p = poses[box_names[0]]
+            if not self._move_actor("tr", p[0] - 0.70, p[1], "ground",
+                                    0.0, self.tr_perf):
+                self._event("pick_unreachable", item=box_names[0],
+                            target=(target["id"] if target else None))
+                return None
             start = [[n, poses[n][0], poses[n][1], poses[n][2], 0.0, 0.0]
-                     for n in names]
-        end = [self._carry_pose("tr", k, n, roll)
-               for k, n in enumerate(names)]
+                     for n in box_names]
+            end = [self._carry_pose("tr", k, n, 0.0)
+                   for k, n in enumerate(box_names)]
+            with self.lock:
+                self.tr_anim = start
+            self._animate("tr", start, end, 0.45)
+            with self.lock:
+                self.tr_anim = []
+                self.tr_carry = [(n, 0.0) for n in box_names]
+            picked.extend(box_names)
+        # 再取天空块：每块单独靠近，保持蓝面朝上。
+        for name in top_names:
+            p = poses[name]
+            if not self._move_tr_near_top(p):
+                break
+            start = [[name, p[0], p[1], p[2],
+                      _yaw_from_pose(p), _roll_from_pose(p)]]
+            with self.lock:
+                idx = len(self.tr_carry)
+                self.tr_anim = start
+            end = [self._carry_pose("tr", idx, name, math.pi)]
+            self._animate("tr", start, end, 0.45)
+            with self.lock:
+                self.tr_anim = []
+                self.tr_carry.append((name, math.pi))
+            picked.append(name)
+        if not picked:
+            return None
         with self.lock:
-            self.tr_anim = start
-        self._animate("tr", start, end, 0.45)
-        with self.lock:
-            self.tr_anim = []
-            self.tr_carry = [(n, roll) for n in names]
-            self.tr_target = target["id"]
-        for n in names:
-            self.used.add(n)
-        self._event("tr_pick", item=names[0], target=target["id"],
-                    need=need, count=len(names))
-        return names
+            if target is not None:
+                self.tr_target = target["id"]
+        for name in picked:
+            self.used.add(name)
+        self._event("tr_pick", item=picked[0],
+                    target=(target["id"] if target else None),
+                    need="mixed", boxes=len(box_names),
+                    tops=len(top_names), count=len(picked))
+        return picked
+
+    def _pick_for(self, target, need):
+        """兼容旧调用：pair=2 个塔基/中段，top=1 个天空块。"""
+        return self._pick_items(
+            target, boxes=2 if need == "pair" else 0,
+            tops=0 if need == "pair" else 1)
 
     # ------------------------------------------------------------- 传递
-    def _deliver_to_br(self):
-        """TR 送料 -> 暂存位 -> BR 取料，全程插值，没有瞬移。"""
+    def _move_br_to_stage_stand(self):
+        """BR 到接料位；从坡道/东侧来时先绕平台西北角，避开传递区料堆。"""
+        with self.lock:
+            bx, by, _ = self.br_pos
+        if math.hypot(bx - BR_STAGE_STAND["x"],
+                      by - BR_STAGE_STAND["y"]) < 0.20:
+            return True
+        if bx >= L.BLUE_TRANSFER_RECT[0] - 0.05:
+            if not self._move_actor("br", BR_APPROACH[0], BR_APPROACH[1],
+                                    "L1", math.pi, self.br_perf):
+                return False
+        return self._move_actor(
+            "br", BR_STAGE_STAND["x"], BR_STAGE_STAND["y"], "L1",
+            BR_STAGE_STAND["yaw"], self.br_perf)
+
+    def _deliver_to_br(self, take=2):
+        """BR 先就位，TR 再上料；TR 卸完先退回地面，BR 最后取料。
+
+        take 由调度器按“目标缺哪一层”决定：PAIR/MID_TOP 取 2，TOP 取 1。
+        TR 带 3 件而 BR 只能取 2 件时，第 3 件进入 staged 缓冲。
+        """
         with self.lock:
             items = list(self.tr_carry)
             busy = bool(self.br_carry or self.br_anim or self.br_held)
+            free_slots = max(0, 3 - len(self.staged))
+            tx, ty, _ = self.tr_pos
         if not items or busy:
             return False
+        take = max(0, min(int(take), 2, len(items)))
+        if len(items) - take > free_slots:
+            return False
+        # 0) 上次中断可能把 TR 留在释放位：先退到地面等待点。
+        if math.hypot(tx - TR_RELEASE[0], ty - TR_RELEASE[1]) < 0.45:
+            if not self._move_actor("tr", TR_HOLD[0], TR_HOLD[1], "ground",
+                                    TR_HOLD_YAW, self.tr_perf):
+                return False
+        # 1) BR 先到接料位：此时传递区还没有新料，不会压到物块。
+        if take and not self._move_br_to_stage_stand():
+            return False
+        # 2) TR 再从坡道上到释放位。
         if not self._move_actor("tr", TR_RELEASE[0], TR_RELEASE[1], "L1",
                                 TR_RELEASE_YAW, self.tr_perf):
             return False
-        if not self._move_actor("br", BR_STAGE_STAND["x"],
-                                BR_STAGE_STAND["y"], "L1",
-                                BR_STAGE_STAND["yaw"], self.br_perf):
-            return False
-        # 1) TR 夹爪把料降到暂存位并松手。
+        # 3) TR 卸料：BR 要取的放上层，缓冲的放下层，取走后不会悬空。
+        with self.lock:
+            base_idx = len(self.staged)
+        total = len(items)
+
+        def stage_z(k):
+            if k < take:
+                return STAGE_Z0 + (base_idx + (total - take) + k) * L.BLOCK
+            return STAGE_Z0 + (base_idx + (k - take)) * L.BLOCK
+
         start = [self._carry_pose("tr", k, n, r)
                  for k, (n, r) in enumerate(items)]
-        end = [[n, BLUE_STAGE[0], BLUE_STAGE[1],
-                STAGE_Z0 + k * L.BLOCK, 0.0, r]
+        end = [[n, BLUE_STAGE[0], BLUE_STAGE[1], stage_z(k), 0.0, r]
                for k, (n, r) in enumerate(items)]
         with self.lock:
             self.tr_carry = []
@@ -609,18 +732,84 @@ class BlueTeam(Node):
         time.sleep(0.15)
         with self.lock:
             self.tr_held = []
-        # 2) BR 伸爪把暂存位上的料取走。
-        bend = [self._carry_pose("br", k, n, r)
-                for k, (n, r) in enumerate(items)]
+        # 4) TR 先离开平台，BR 再取料：两台车不会同时在传递区。
+        self._move_actor("tr", TR_HOLD[0], TR_HOLD[1], "ground",
+                         TR_HOLD_YAW, self.tr_perf)
+        # 5) BR 只取这一趟需要的数量。
+        if take:
+            bend = [self._carry_pose("br", k, n, r)
+                    for k, (n, r) in enumerate(items[:take])]
+            with self.lock:
+                self.br_anim = [list(e) for e in end[:take]]
+            self._animate("br", end[:take], bend, 0.45)
+            with self.lock:
+                self.br_anim = []
+                self.br_carry = list(items[:take])
+                self.br_target = self.tr_target
+                self.tr_target = None
+        else:
+            with self.lock:
+                self.br_target = self.tr_target
+                self.tr_target = None
+        leftovers = [list(e) for e in end[take:]]
         with self.lock:
-            self.br_anim = [list(e) for e in end]
-        self._animate("br", end, bend, 0.45)
+            self.staged.extend(leftovers)
+        self._event("handover", item=items[0][0], count=take,
+                    staged=len(leftovers))
+        return True
+
+    def _take_staged(self, names):
+        """从传递区缓冲取指定物料（按名字），支持任意 ≤2 件组合。"""
+        with self.lock:
+            staged = [list(e) for e in self.staged]
+            if self.br_carry or self.br_anim or self.br_held:
+                return False
+        wanted = list(names)
+        by_name = {e[0]: e for e in staged}
+        picked = [by_name[name] for name in wanted if name in by_name]
+        if not picked or len(picked) > 2:
+            return False
+        if not self._move_br_to_stage_stand():
+            return False
+        bend = [self._carry_pose("br", k, e[0], e[5])
+                for k, e in enumerate(picked)]
+        with self.lock:
+            self.br_anim = [list(e) for e in picked]
+        self._animate("br", picked, bend, 0.45)
         with self.lock:
             self.br_anim = []
-            self.br_carry = list(items)
-            self.br_target = self.tr_target
-            self.tr_target = None
-        self._event("handover", item=items[0][0], count=len(items))
+            self.br_carry = [(e[0], e[5]) for e in picked]
+            self.staged = [e for e in self.staged
+                           if e[0] not in set(wanted)]
+        self._event("take_stage", count=len(picked),
+                    item=picked[0][0])
+        return True
+
+    def _stage_carried(self):
+        """BR 暂时无合法塔位时，把物料放回传递区缓冲，而不是场地表面。"""
+        with self.lock:
+            items = list(self.br_carry)
+            free_slots = max(0, 3 - len(self.staged))
+            base_idx = len(self.staged)
+            if not items or self.br_anim or self.br_held:
+                return False
+            if len(items) > free_slots:
+                return False
+        if not self._move_br_to_stage_stand():
+            return False
+        start = [self._carry_pose("br", k, n, r)
+                 for k, (n, r) in enumerate(items)]
+        end = [[n, BLUE_STAGE[0], BLUE_STAGE[1],
+                STAGE_Z0 + (base_idx + k) * L.BLOCK, 0.0, r]
+               for k, (n, r) in enumerate(items)]
+        with self.lock:
+            self.br_carry = []
+            self.br_anim = start
+        self._animate("br", start, end, 0.45)
+        with self.lock:
+            self.br_anim = []
+            self.staged.extend(end)
+        self._event("stage_carried", count=len(items))
         return True
 
     def _handoff_stone(self):
@@ -651,24 +840,55 @@ class BlueTeam(Node):
         return True
 
     # ------------------------------------------------------------- 放塔
+    def _roles_for(self, height, slots, items):
+        """把携带的物料翻译成 (kind, layer_index) 序列；非法返回 None。"""
+        roles = []
+        h = height
+        for name, _roll in items:
+            if L.is_top_block(name):
+                if h != 2 or slots[2] is not None:
+                    return None
+                roles.append(("top", 2))
+                h = 3
+            else:
+                if h >= 2 or slots[h] is not None:
+                    return None
+                roles.append(("base" if h == 0 else "mid", h))
+                h += 1
+        if not roles:
+            return None
+        # 对方已经放了 base/mid 的塔：补顶是合法狙击；往上补自己的
+        # base/mid 属于 §3.5.5 的灰区，默认不做。
+        for i in range(min(height, 2)):
+            if (slots[i] is not None
+                    and not slots[i][0].startswith("base_blue_")):
+                if any(not L.is_top_block(n) for n, _r in items):
+                    return None
+                break
+        return roles
+
+    def _stand_for(self, target, roles):
+        if (target["level"] == "L2"
+                and self.profile["perf"].get("reach_l2_from_l1")
+                and target["x"] > 0.0
+                and all(kind != "top" for kind, _idx in roles)):
+            # 规则 3.5.4 注：站 L1 可以把 base/mid 放进 L2 建塔处；
+            # 只有 L2 的 top 必须完全在 L2。西侧 L2 位在红方半场，
+            # 蓝方 BR 不能站 L1 过去，只能正常爬 L2。
+            return (1.98, target["y"], "L1", math.pi)
+        return L.tower_stand_pose(target, team="blue")
+
     def _place_at_tower(self, target, items):
         level = target["level"]
-        pair = len(items) == 2
         height, slots = self._tower_layers(target)
-        legal = (
-            pair and height == 0 and all(s is None for s in slots)
-            and all(not L.is_top_block(n) for n, _r in items)
-        ) or (
-            not pair and height == 2 and slots[2] is None
-            and L.is_top_block(items[0][0])
-        )
-        if not legal:
+        roles = self._roles_for(height, slots, items)
+        if not roles:
             self._event("place_abort", target=target["id"], height=height,
                         reason="illegal_target")
             self.place_fail[target["id"]] = \
                 self.place_fail.get(target["id"], 0) + 1
             return False
-        wx, wy, stand_level, yaw = L.tower_stand_pose(target, team="blue")
+        wx, wy, stand_level, yaw = self._stand_for(target, roles)
         if not self._move_actor("br", wx, wy, stand_level, yaw,
                                 self.br_perf):
             self.unreachable_until[target["id"]] = time.time() + 8.0
@@ -690,13 +910,12 @@ class BlueTeam(Node):
             if failures >= 2:
                 self.unreachable_until[target["id"]] = time.time() + 6.0
             return False
-        idx = 0 if pair else 2
         place_yaw = round(yaw / (math.pi / 2.0)) * (math.pi / 2.0)
         start = [self._carry_pose("br", k, n, r)
                  for k, (n, r) in enumerate(items)]
         end = [[n, target["x"], target["y"],
-                L.stack_z(level, idx + k) + 0.015, place_yaw, r]
-               for k, (n, r) in enumerate(items)]
+                L.stack_z(level, idx) + 0.015, place_yaw, r]
+               for (n, r), (_kind, idx) in zip(items, roles)]
         with self.lock:
             self.br_carry = []
             self.br_anim = start
@@ -712,8 +931,7 @@ class BlueTeam(Node):
             self.br_anim = []
             self.br_target = None
         time.sleep(0.25)
-        kinds = ("base", "mid") if pair else ("top",)
-        for k, kind in enumerate(kinds):
+        for k, (kind, _idx) in enumerate(roles):
             self.score += POINTS[level][kind]
             self._event("place", target=target["id"], level=level,
                         item=kind, name=items[k][0],
@@ -722,7 +940,6 @@ class BlueTeam(Node):
         return True
 
     def _legal_targets_for(self, items):
-        pair = len(items) == 2
         poses = self.gz.poses()
         out = []
         for t in L.TOWERS:
@@ -731,138 +948,13 @@ class BlueTeam(Node):
             if self.unreachable_until.get(t["id"], 0.0) > time.time():
                 continue
             height, slots = self._tower_layers(t, poses)
-            ok = (
-                pair and height == 0 and all(s is None for s in slots)
-            ) or (
-                not pair and height == 2 and slots[2] is None
-                and L.is_top_block(items[0][0])
-            )
-            if not ok:
+            roles = self._roles_for(height, slots, items)
+            if not roles:
                 continue
-            wx, wy, level, _yaw = L.tower_stand_pose(t, team="blue")
+            wx, wy, level, _yaw = self._stand_for(t, roles)
             if self._route_exists("br", wx, wy, level):
                 out.append(t)
         return out
-
-    def _park_block(self):
-        """临时放料位上是否压着一个天空块。"""
-        poses = self.gz.poses()
-        claimed = self._claimed()
-        for name, p in poses.items():
-            if name in claimed or not L.is_game_block(name):
-                continue
-            if (math.hypot(p[0] - BLUE_PARK[0], p[1] - BLUE_PARK[1])
-                    < 0.30):
-                return (name, p)
-        return None
-
-    def _stash_top(self):
-        """把暂时无塔可放的天空块放到自己的临时位，释放 BR 去搬塔基。"""
-        with self.lock:
-            items = list(self.br_carry)
-        if len(items) != 1 or not L.is_top_block(items[0][0]):
-            return False
-        if self._park_block() is not None:
-            return False
-        if not self._move_actor("br", BR_STAGE_STAND["x"],
-                                BR_STAGE_STAND["y"], "L1",
-                                BR_STAGE_STAND["yaw"], self.br_perf):
-            return False
-        name, roll = items[0]
-        start = [self._carry_pose("br", 0, name, roll)]
-        end = [[name, BLUE_PARK[0], BLUE_PARK[1], STAGE_Z0, 0.0, roll]]
-        with self.lock:
-            self.br_carry = []
-        self._animate("br", start, end, 0.5)
-        with self.lock:
-            self.br_anim = []
-            self.br_target = None
-        self.parked = (name, roll)
-        self._event("stash_top", name=name)
-        return True
-
-    def _take_park(self):
-        """出现“已有两层”的塔时，把临时位上的天空块取回。"""
-        park = self._park_block()
-        if park is None:
-            self.parked = None
-            return False
-        name, p = park
-        cached = getattr(self, "parked", None)
-        roll = cached[1] if cached else math.pi
-        if not self._move_actor("br", BR_STAGE_STAND["x"],
-                                BR_STAGE_STAND["y"], "L1",
-                                BR_STAGE_STAND["yaw"], self.br_perf):
-            return False
-        start = [[name, p[0], p[1], p[2], 0.0, roll]]
-        end = [self._carry_pose("br", 0, name, roll)]
-        self._animate("br", start, end, 0.45)
-        with self.lock:
-            self.br_anim = []
-            self.br_carry = [(name, roll)]
-        self.parked = None
-        self._event("take_park", name=name)
-        return True
-
-    def _build_once(self):
-        with self.lock:
-            tr_items = list(self.tr_carry)
-            br_items = list(self.br_carry)
-            busy = bool(self.tr_anim or self.br_anim
-                        or self.tr_held or self.br_held)
-        if busy:
-            return False
-        if tr_items:
-            return self._deliver_to_br()
-        if br_items:
-            targets = self._legal_targets_for(br_items)
-            if targets:
-                target = self.rng.choice(targets)
-                self.br_target = target["id"]
-                return self._place_at_tower(target, br_items)
-            # 天空块暂时无塔可放：先放到自己的临时位，释放 BR 去搬塔基；
-            # 等建出“已有两层”的塔再取回，绝不丢在场地或别人塔上。
-            if self._stash_top():
-                return True
-            time.sleep(0.2)
-            return False
-        parked = getattr(self, "parked", None)
-        if parked is not None and not tr_items:
-            targets = self._legal_targets_for([parked])
-            if targets and self._take_park():
-                target = self.rng.choice(targets)
-                self.br_target = target["id"]
-                with self.lock:
-                    carried = list(self.br_carry)
-                return self._place_at_tower(target, carried)
-        poses = self.gz.poses()
-        empty, finish = [], []
-        for t in L.TOWERS:
-            if not self._blue_tower_legal(t):
-                continue
-            if self.unreachable_until.get(t["id"], 0.0) > time.time():
-                continue
-            height, slots = self._tower_layers(t, poses)
-            if height == 0 and all(s is None for s in slots):
-                empty.append(t)
-            elif height == 2 and slots[2] is None:
-                finish.append(t)
-        self.rng.shuffle(empty)
-        self.rng.shuffle(finish)
-        # 先把已有两层的塔补完，再开新塔，效率更高。
-        order = [(t, "top") for t in finish] + [(t, "pair") for t in empty]
-        for target, need in order:
-            wx, wy, level, _yaw = L.tower_stand_pose(target, team="blue")
-            if not self._route_exists("br", wx, wy, level):
-                continue
-            if self._pick_for(target, need) is None:
-                continue
-            if not self._deliver_to_br():
-                return False
-            with self.lock:
-                carried = list(self.br_carry)
-            return self._place_at_tower(target, carried)
-        return False
 
     # ------------------------------------------------------------- 其他
     def _law_ok(self):
@@ -878,10 +970,8 @@ class BlueTeam(Node):
             name, kind, r33 = slots[2]
             if kind != "top" or L.top_red_face_up(name, r33):
                 continue
-            # 抢对手 base/mid 再补顶是合法攻击，但这种塔不算保护法塔。
-            if not all(slots[i][0].startswith("base_blue_")
-                       for i in (0, 1)):
-                continue
+            # §3.5.7：与塔顶同色的队伍被视为建成全塔，即使 base/mid
+            # 是对方放的。所以这里只看到顶色，不再要求 base/mid 都是蓝方。
             full += 1
             if t["owner"] == "public":
                 public += 1
@@ -892,9 +982,12 @@ class BlueTeam(Node):
             if self.br_carry or self.br_anim or self.br_held:
                 return False
         poses = self.gz.poses()
+        prefer = self.profile["attack"]["prefer"]
         choices = []
         for t in L.TOWERS:
-            if not (t["owner"] == "public" or t["x"] < 0.0):
+            # 只能翻公共区：L1 公共 + 全 L2。红方 L1 专属角属于
+            # 对方专属领地，蓝方 BR 越界即区域犯规（§6.2.2）。
+            if t["owner"] != "public" or not self._blue_tower_legal(t):
                 continue
             height, slots = self._tower_layers(t, poses)
             if height != 3:
@@ -903,11 +996,15 @@ class BlueTeam(Node):
             if kind != "top" or not L.top_red_face_up(name, r33):
                 continue
             wx, wy, level, _yaw = L.tower_stand_pose(t, team="blue")
-            if self._route_exists("br", wx, wy, level):
-                choices.append((t, name, poses[name]))
+            if not self._route_exists("br", wx, wy, level):
+                continue
+            zone = "L2" if t["level"] == "L2" else "L1_PUB"
+            rank = prefer.index(zone) if zone in prefer else len(prefer)
+            choices.append((rank, t, name, poses[name]))
         if not choices:
             return False
-        target, name, p = self.rng.choice(choices)
+        choices.sort(key=lambda item: (item[0], item[1]["id"]))
+        _rank, target, name, p = choices[0]
         wx, wy, level, yaw = L.tower_stand_pose(target, team="blue")
         if not self._move_actor("br", wx, wy, level, yaw, self.br_perf):
             self._event("attack_unreachable", target=target["id"])
@@ -934,8 +1031,27 @@ class BlueTeam(Node):
         with self.lock:
             self.br_anim = []
         self._event("attack_flip", target=target["id"], top=name,
+                    level=target["level"],
+                    points=POINTS[target["level"]]["top"],
                     elapsed=round(elapsed, 1))
         return True
+
+    def _log_plan(self, kind, **data):
+        self.plan_seq += 1
+        payload = {
+            "seed": self.seed,
+            "seq": self.plan_seq,
+            "t": round(time.time() - self.t0, 2),
+            "phase": self.phase,
+            "kind": kind,
+            "law": self.protection_ever,
+            "stone": self.stone_done,
+            "stone_lost": self.stone_lost,
+            "profile": self.profile["name"],
+        }
+        payload.update(data)
+        self.get_logger().info("BLUE_PLAN " + json.dumps(
+            payload, ensure_ascii=False))
 
     def _try_stone(self):
         with self.lock:
@@ -998,34 +1114,12 @@ class BlueTeam(Node):
         while rclpy.ok() and not self.gz.poses():
             time.sleep(0.2)
         self.t0 = time.time()
-        while rclpy.ok() and time.time() - self.t0 < 180.0:
+        while rclpy.ok() and time.time() - self.t0 < self.horizon:
             try:
-                elapsed = time.time() - self.t0
-                if self._law_ok():
-                    if self.protection_since is None:
-                        self.protection_since = time.time()
-                        delay = self.rng.uniform(3.0, 25.0)
-                        self.stone_due = time.time() + delay
-                        self._event("stone_schedule",
-                                    delay=round(delay, 2))
-                    elif (not self.stone_done and self.stone_due is not None
-                          and time.time() >= self.stone_due):
-                        if self._try_stone():
-                            continue
-                        self.stone_due = time.time() + 5.0
-
-                progress = elapsed / 180.0
-                strength = max(
-                    0.0, min(1.0, (self.attack_bias + 1.0) / 2.0))
-                attack_p = (0.03 + 0.52 * strength * strength) * (
-                    0.35 + 0.65 * progress)
-                if (self.rng.random() < attack_p
-                        and self._attack_once(elapsed)):
-                    continue
-                if not self._build_once():
-                    time.sleep(0.25)
-                # Random hesitation is independent of planner failures.
-                time.sleep(self.rng.uniform(0.02, 0.35))
+                now = time.time()
+                elapsed = now - self.t0
+                self.planner.step(now, elapsed)
+                time.sleep(self.profile["scheduler"]["replan_period"])
             except Exception as exc:
                 self._event("execution_error", error=str(exc)[:240])
                 time.sleep(0.5)

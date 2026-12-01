@@ -11,6 +11,7 @@ import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -19,6 +20,10 @@ from seed_mix import compose_seed
 
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src" / "br_sim"))
+from br_sim.blue_profile import (  # noqa: E402
+    load_profile as load_blue_profile,
+    load_profile_file as load_blue_profile_file)
 LAUNCH = ROOT / "src" / "br_sim" / "launch" / "br_sim.launch.py"
 OUT = ROOT / "results" / "adversarial"
 EPISODES_OUT = OUT / "episodes"
@@ -183,7 +188,8 @@ def _parse(path, seed, pose_path=None):
 
 
 def run_episode(index, seed, seconds, backend, attack_bias,
-                perf_min, perf_max, stairs_probability):
+                perf_min, perf_max, stairs_probability,
+                profile_file=""):
     OUT.mkdir(parents=True, exist_ok=True)
     episode_dir = EPISODES_OUT / ("ep_%03d_seed_%d" % (index, seed))
     episode_dir.mkdir(parents=True, exist_ok=True)
@@ -197,14 +203,16 @@ def run_episode(index, seed, seconds, backend, attack_bias,
         "GZ_PARTITION": "nuwa_blue_%03d_%d" % (index, seed),
         "IGN_PARTITION": "nuwa_blue_%03d_%d" % (index, seed),
     })
+    profile_arg = (" blue_profile_file:=%s" % profile_file
+                   if profile_file else "")
     shell = (
         "source %s/tools/env.sh >/dev/null 2>&1 && exec ros2 launch %s "
         "gui:=false webview:=false replay_web:=false backend:=%s opponent:=blue "
         "blue_seed:=%d blue_attack_bias:=%s "
         "blue_performance_min:=%s blue_performance_max:=%s "
-        "blue_stairs_probability:=%s"
+        "blue_stairs_probability:=%s horizon:=%s%s"
         % (ROOT, LAUNCH, backend, seed, attack_bias, perf_min, perf_max,
-           stairs_probability))
+           stairs_probability, seconds, profile_arg))
     started = time.monotonic()
     with log.open("w", encoding="utf-8") as fh:
         proc = subprocess.Popen(
@@ -258,6 +266,7 @@ def run_episode(index, seed, seconds, backend, attack_bias,
         "wall_sec": round(time.monotonic() - started, 1),
         "log": str(log.relative_to(OUT)),
         "poses": str(poses.relative_to(OUT)),
+        "profile_file": str(profile_file) if profile_file else "",
     })
     # Every episode gets a sidecar beside its log and pose trace. The unified
     # replay server discovers that directory without a per-run port/command.
@@ -459,6 +468,9 @@ def write_report(rows):
         "| episodes | %d |" % summary["n"],
         "| red backend | %s |" % (
             rows[0].get("backend", "unknown") if rows else "unknown"),
+        "| blue profile | %s |" % ", ".join(sorted({
+            (row.get("blue_config") or {}).get("profile", {}).get(
+                "name", "unknown") for row in rows})) or "unknown",
         "| episode duration | %.1f s |" % (
             rows[0].get("seconds", 0) if rows else 0),
         "| Gazebo sim duration mean/min/max | %.1f / %.1f / %.1f s |" % (
@@ -572,6 +584,10 @@ def main():
     ap.add_argument("--seed-list", default="",
                     help="逗号分隔的 seed 列表，优先于 seed-base 递增")
     ap.add_argument("--blue-stairs-probability", default="0.0")
+    ap.add_argument("--blue-profile-file", default="",
+                    help="蓝方 profile JSON 文件（控制台写入）")
+    ap.add_argument("--blue-profile", default="balanced_L2",
+                    help="未给 profile 文件时的 preset 名或完整 JSON")
     ap.add_argument("--out", default=str(OUT),
                     help="batch output root; logs are grouped per episode")
     ap.add_argument("--report-only", action="store_true",
@@ -580,6 +596,21 @@ def main():
     OUT = Path(args.out).resolve()
     EPISODES_OUT = OUT / "episodes"
     OUT.mkdir(parents=True, exist_ok=True)
+
+    try:
+        if args.blue_profile_file:
+            profile_path = Path(args.blue_profile_file).resolve()
+            blue_profile, profile_key = load_blue_profile_file(profile_path)
+        else:
+            blue_profile, profile_key = load_blue_profile(args.blue_profile)
+            profile_path = OUT / "blue_profile.json"
+            profile_path.write_text(json.dumps(
+                blue_profile, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise SystemExit("蓝方 profile 无效：%s" % exc)
+    print("blue profile: %s (%s)" % (blue_profile["name"], profile_key),
+          flush=True)
 
     def handle_signal(_signum, _frame):
         _stop_active_processes()
@@ -635,18 +666,19 @@ def main():
         # 蓝方参数并入种子：同一 base seed 下改动参数即得到不同种子。
         jobs = [(i, compose_seed(
             base, args.performance_min, args.performance_max,
-            args.attack_bias, args.blue_stairs_probability))
+            args.attack_bias, args.blue_stairs_probability, profile_key))
             for i, base in base_jobs]
         if jobs:
             print("seed fold: base %d -> %d (pmin=%s pmax=%s attack=%s "
-                  "stairs=%s)"
+                  "stairs=%s profile=%s)"
                   % (base_jobs[0][1], jobs[0][1], args.performance_min,
                      args.performance_max, args.attack_bias,
-                     args.blue_stairs_probability), flush=True)
+                     args.blue_stairs_probability, profile_key), flush=True)
         futures = [
             pool.submit(run_episode, i, seed, args.seconds, args.backend,
                         args.attack_bias, args.performance_min,
-                        args.performance_max, args.blue_stairs_probability)
+                        args.performance_max, args.blue_stairs_probability,
+                        str(profile_path))
             for i, seed in jobs]
         for fut in concurrent.futures.as_completed(futures):
             row = fut.result()

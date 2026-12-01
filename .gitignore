@@ -2,9 +2,18 @@ build/
 install/
 log/
 results/
+runs/
 tmp/
 *.lock
 __pycache__/
 *.pyc
 .pytest_cache/
+.venv/
+*.egg-info/
 .DS_Store
+
+# 训练/评估产物（权重与逐局日志不入库）
+*.pt
+*.npz
+*.jsonl
+*.log

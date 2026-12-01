@@ -29,7 +29,10 @@ def build_decision_backend(name, **kwargs):
     if name in ("laya", "layamodel", "llm"):
         from .laya_backend import LayaBackend
         return LayaBackend(**kwargs)
-    if name in ("rl", "rl-stub", "rl_stub"):
+    if name in ("value", "policy", "rl"):
+        from .value_backend import ValueBackend
+        return ValueBackend(**kwargs)
+    if name in ("rl-stub", "rl_stub", "rlstub"):
         from .rl_stub import RLBackend
         return RLBackend(**kwargs)
     from .heuristic import HeuristicBackend

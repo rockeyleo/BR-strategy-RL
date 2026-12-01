@@ -34,7 +34,7 @@ def normalize(performance_min, performance_max, attack_bias,
 
 
 def compose_seed(seed, performance_min, performance_max, attack_bias,
-                 stairs_probability):
+                 stairs_probability, profile_key=""):
     """返回由种子与蓝方参数共同决定的等价 seed（非负）。"""
     lo, hi, bias, stairs = normalize(
         performance_min, performance_max, attack_bias, stairs_probability)
@@ -44,6 +44,7 @@ def compose_seed(seed, performance_min, performance_max, attack_bias,
         "%.6f" % hi,
         "%.6f" % bias,
         "%.6f" % stairs,
+        str(profile_key),
     ])
     digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "big") & MASK

@@ -134,7 +134,8 @@ def _obs_to_text(obs, lessons=(), candidates=()):
 class LayaBackend(DecisionBackend):
     name = "laya"
 
-    def __init__(self, device=None, model="english", lessons_path=""):
+    def __init__(self, device=None, model="english", lessons_path="",
+                 **_kwargs):
         self.device = device or os.environ.get("LAYA_DEVICE", "cuda")
         self.model = model
         self.lessons = load_lessons(lessons_path or None)

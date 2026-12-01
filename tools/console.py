@@ -42,15 +42,22 @@ LOCK_FILE = ROOT / ".br_sim.launch.lock"
 MAX_LOG_LINES = 1200
 
 sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT / "src" / "br_sim"))
 import replay_server as replay  # noqa: E402
 from seed_mix import compose_seed  # noqa: E402
+from br_sim.blue_profile import (  # noqa: E402
+    PRESETS as BLUE_PRESETS, load_profile as load_blue_profile,
+    preset_catalog as blue_preset_catalog,
+    profile_summary as blue_profile_summary)
 
 replay.RESULTS_ROOT = RESULTS
 replay.LAYOUT = replay._layout_payload()
 
 RUNTIME_LOCK = threading.Lock()
 SIM = {"proc": None, "started": 0.0, "params": {}, "cmd": [],
-       "log_path": "", "lines": deque(maxlen=MAX_LOG_LINES)}
+       "log_path": "", "poses_path": "", "recorder": None,
+       "lines": deque(maxlen=MAX_LOG_LINES),
+       "last_live": None, "finished": False, "exit_code": None}
 BATCH = {"proc": None, "started": 0.0, "params": {}, "cmd": [],
          "out": "", "log_path": "", "lines": deque(maxlen=MAX_LOG_LINES),
          "progress": [], "mean": None, "summary": None, "error": ""}
@@ -78,6 +85,19 @@ def _fetch_json(url, timeout=0.6):
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
+
+
+def _serve_log(path):
+    """读取控制台保存的日志文件，供 UI 直接查看。"""
+    if not path:
+        return 404, "未启用日志保存：启动时未勾选“保存日志文件”"
+    target = Path(path)
+    if not target.is_file():
+        return 404, "日志文件尚未生成：%s" % path
+    try:
+        return 200, target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return 500, "读取日志失败：%s" % exc
 
 
 def _sim_lock_held():
@@ -165,14 +185,28 @@ def start_sim(params):
     attack = "99.0" if abs(attack_value - 99.0) < 1e-6 else \
         str(max(-1.0, min(1.0, attack_value)))
     stairs = str(max(0.0, min(1.0, _num(params, "stairs_probability", 0.0))))
+    profile_raw = str(params.get("profile", "") or "").strip() \
+        or "balanced_L2"
+    try:
+        blue_profile, profile_key = load_blue_profile(profile_raw)
+    except ValueError as exc:
+        return 400, str(exc)
     # 蓝方参数并入种子：同一输入 seed 下改动任一参数都会得到不同种子。
     effective_seed = compose_seed(
-        base_seed, perf_min, perf_max, attack, stairs)
+        base_seed, perf_min, perf_max, attack, stairs, profile_key)
     log_on = bool(params.get("log", True))
 
     CONSOLE_DIR.mkdir(parents=True, exist_ok=True)
+    profile_path = CONSOLE_DIR / "blue_profile.json"
+    try:
+        profile_path.write_text(json.dumps(
+            blue_profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        return 500, "写入蓝方 profile 失败：%s" % exc
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = CONSOLE_DIR / ("sim_%s.log" % stamp) if log_on else None
+    poses_path = CONSOLE_DIR / ("sim_%s.poses.jsonl" % stamp) \
+        if log_on else None
     log_handle = None
     if log_path is not None:
         try:
@@ -194,6 +228,8 @@ def start_sim(params):
         "blue_performance_min:=%s" % perf_min,
         "blue_performance_max:=%s" % perf_max,
         "blue_stairs_probability:=%s" % stairs,
+        "blue_profile_file:=%s" % profile_path,
+        "horizon:=%s" % seconds,
     ]
     env = os.environ.copy()
     env.update({
@@ -202,6 +238,9 @@ def start_sim(params):
         "NUWA_EPISODE_SECONDS": str(seconds),
         "NUWA_FORCE_NVIDIA": "1" if gui else "0",
         "NUWA_DECISION_SNAPSHOT": str(SNAPSHOT),
+        "ROS_LOCALHOST_ONLY": "1",
+        "GZ_PARTITION": "nuwa_console_%s" % stamp,
+        "IGN_PARTITION": "nuwa_console_%s" % stamp,
     })
     try:
         proc = subprocess.Popen(
@@ -213,11 +252,30 @@ def start_sim(params):
             log_handle.close()
         return 500, "启动失败：%s" % exc
 
+    recorder = None
+    if mode == "once" and poses_path is not None:
+        rec_cmd = (
+            "sleep 3; source %s/tools/env.sh >/dev/null 2>&1 && "
+            "PYTHONPATH=%s/src/br_sim:$PYTHONPATH python3 "
+            "%s/tools/replay_recorder.py --out %s --seconds %s"
+            % (ROOT, ROOT, ROOT, poses_path,
+               max(seconds * 3.0 + 60.0, seconds + 120.0)))
+        try:
+            recorder = subprocess.Popen(
+                ["bash", "-lc", rec_cmd], cwd=str(ROOT), env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+                start_new_session=True)
+        except OSError:
+            recorder = None
+
     with RUNTIME_LOCK:
         SIM["lines"].clear()
         SIM.update({
             "proc": proc, "started": time.time(), "cmd": cmd,
             "log_path": str(log_path or ""),
+            "poses_path": str(poses_path or ""),
+            "recorder": recorder,
+            "last_live": None, "finished": False, "exit_code": None,
             "params": {
                 "gui": gui, "backend": backend, "seconds": seconds,
                 "mode": mode,
@@ -226,6 +284,9 @@ def start_sim(params):
                 "performance_min": perf_min,
                 "performance_max": perf_max, "attack_bias": attack,
                 "stairs_probability": stairs, "log": log_on,
+                "profile": blue_profile["name"],
+                "profile_key": profile_key,
+                "profile_path": str(profile_path),
             },
         })
     threading.Thread(target=_pump, args=(proc, SIM["lines"], log_handle),
@@ -235,33 +296,73 @@ def start_sim(params):
                          args=(proc, seconds, SIM["started"]),
                          daemon=True).start()
     return 200, {"ok": True, "pid": proc.pid,
-                 "log": str(log_path or ""), "cmd": cmd}
+                 "log": str(log_path or ""), "poses": str(poses_path or ""),
+                 "cmd": cmd}
+
+
+def _latest_sim_time():
+    """从蓝方日志里取最新仿真时间；比看 8765 的 /state 更可靠。"""
+    with RUNTIME_LOCK:
+        lines = list(SIM["lines"])
+    for line in reversed(lines):
+        if "BLUE_EVENT " in line:
+            raw = line.split("BLUE_EVENT ", 1)[1]
+        elif "BLUE_PLAN " in line:
+            raw = line.split("BLUE_PLAN ", 1)[1]
+        else:
+            continue
+        try:
+            payload = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        value = payload.get("sim_t", payload.get("t"))
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _saw_final():
+    """蓝方到达 horizon 时会写 kind=final；这是最可靠的本局结束信号。"""
+    with RUNTIME_LOCK:
+        lines = list(SIM["lines"])
+    for line in reversed(lines):
+        if "BLUE_EVENT " not in line:
+            continue
+        try:
+            payload = json.loads(line.split("BLUE_EVENT ", 1)[1])
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if payload.get("kind") == "final":
+            return True
+    return False
 
 
 def _once_watchdog(proc, seconds, started_at):
-    """单局模式：到设定仿真时长后自动停止。
+    """单局模式：蓝方写出 kind=final 后立即停止本局。
 
-    start.sh 只在 NUWA_AUTO_RESTART=1 的循环模式里按仿真时间计时；
-    单局模式直接 exec ros2 launch，不会自己停，这里补一个看门狗。
+    仿真可能跑得比墙钟慢，墙钟只作为完全拿不到蓝方日志时的兜底。
     """
-    deadline = started_at + seconds + 90.0
-    wall_cutoff = started_at + seconds + 45.0
-    while _alive(proc) and time.time() < deadline:
+    hard_deadline = started_at + max(seconds * 3.0 + 120.0,
+                                     seconds + 180.0)
+    while _alive(proc) and time.time() < hard_deadline:
+        if _saw_final():
+            break
         state = _fetch_json("http://127.0.0.1:8765/state", timeout=0.8)
         if state is not None:
-            try:
-                if float(state.get("t") or 0.0) >= seconds:
-                    break
-            except (TypeError, ValueError):
-                pass
-        elif time.time() >= wall_cutoff:
+            with RUNTIME_LOCK:
+                SIM["last_live"] = state
+        elif _latest_sim_time() is None \
+                and time.time() >= started_at + seconds + 60.0:
             break
         time.sleep(1.0)
     with RUNTIME_LOCK:
         current = SIM["proc"] is proc and SIM["started"] == started_at
-    if current and _alive(proc):
-        SIM["lines"].append(
-            "=== 到达 %s s，控制台自动停止仿真 ===" % seconds)
+    if current:
+        if _alive(proc):
+            SIM["lines"].append(
+                "=== 到达 %s s，控制台自动停止仿真 ===" % seconds)
         stop_sim()
 
 
@@ -269,6 +370,7 @@ def stop_sim():
     if _alive(BATCH["proc"]):
         return 409, "批量测试正在运行；停止仿真会误杀批量实例，请先停批量测试"
     proc = SIM["proc"]
+    exit_code = None
     if _alive(proc):
         try:
             os.killpg(proc.pid, signal.SIGINT)
@@ -281,6 +383,22 @@ def stop_sim():
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+    if proc is not None:
+        exit_code = proc.poll()
+    with RUNTIME_LOCK:
+        recorder = SIM["recorder"]
+    if recorder is not None and recorder.poll() is None:
+        try:
+            os.killpg(recorder.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            recorder.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(recorder.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     try:
         subprocess.run(["bash", str(TOOLS / "stop.sh")], cwd=str(ROOT),
                        timeout=40, stdout=subprocess.DEVNULL,
@@ -288,8 +406,84 @@ def stop_sim():
     except (OSError, subprocess.TimeoutExpired):
         pass
     with RUNTIME_LOCK:
+        poses_path = SIM["poses_path"]
+        log_path = SIM["log_path"]
+        params = dict(SIM["params"])
+        SIM["recorder"] = None
+        SIM["finished"] = True
+        if exit_code is not None:
+            SIM["exit_code"] = exit_code
         SIM["proc"] = None if not _alive(SIM["proc"]) else SIM["proc"]
+    if poses_path:
+        _write_sim_result(poses_path, log_path, params)
     return 200, {"ok": True}
+
+
+def _write_sim_result(poses_path, log_path, params):
+    """给单局仿真补一份 result.json，让调试记录能显示得分/种子。"""
+    if not poses_path:
+        return
+    target = Path(poses_path).with_name(
+        Path(poses_path).name.replace(".poses.jsonl", ".result.json"))
+    text = ""
+    if log_path:
+        try:
+            text = Path(log_path).read_text(
+                encoding="utf-8", errors="ignore")
+        except OSError:
+            pass
+    lines = text.splitlines() if text else list(SIM["lines"])
+    blue_scores = []
+    attacks = 0
+    last_t = 0.0
+    seed = params.get("base_seed", params.get("effective_seed"))
+    anomalies = []
+    for line in lines:
+        payload = None
+        if "BLUE_EVENT " in line:
+            try:
+                payload = json.loads(line.split("BLUE_EVENT ", 1)[1])
+            except (ValueError, json.JSONDecodeError):
+                pass
+            if payload is not None:
+                score = payload.get("score")
+                if isinstance(score, (int, float)):
+                    blue_scores.append(int(score))
+                attacks += int(payload.get("kind") == "attack_flip")
+                value = payload.get("sim_t")
+                if isinstance(value, (int, float)):
+                    last_t = max(last_t, float(value))
+        elif "BLUE_PLAN " in line:
+            try:
+                payload = json.loads(line.split("BLUE_PLAN ", 1)[1])
+            except (ValueError, json.JSONDecodeError):
+                pass
+            if payload is not None:
+                value = payload.get("t")
+                if isinstance(value, (int, float)):
+                    last_t = max(last_t, float(value))
+        if "Traceback" in line and "KeyboardInterrupt" not in line \
+                and "ExternalShutdownException" not in line:
+            anomalies.append("runtime_error")
+    totals = [int(v) for v in re.findall(r"总分 (\d+)", text)]
+    result = {
+        "seed": seed,
+        "effective_seed": params.get("effective_seed"),
+        "backend": params.get("backend"),
+        "episode": None,
+        "seconds": params.get("seconds"),
+        "profile": params.get("profile"),
+        "red_score": max(totals) if totals else 0,
+        "blue_score": max(blue_scores) if blue_scores else 0,
+        "blue_attacks": attacks,
+        "duration": round(last_t, 2),
+        "anomalies": anomalies,
+    }
+    try:
+        target.write_text(json.dumps(result, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _latest_scores(lines):
@@ -311,14 +505,39 @@ def _latest_scores(lines):
     return {"red": red, "blue": blue}
 
 
+def _parse_json_tail(lines, prefix, limit=24):
+    out = []
+    for line in lines:
+        idx = line.find(prefix)
+        if idx < 0:
+            continue
+        try:
+            payload = json.loads(line[idx + len(prefix):])
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            out.append(payload)
+    return out[-limit:]
+
+
 def sim_status():
     proc = SIM["proc"]
     running = _alive(proc)
-    exit_code = None if proc is None or running else proc.poll()
     live = _fetch_json("http://127.0.0.1:8765/state") if running else None
+    sim_t = _latest_sim_time()
     with RUNTIME_LOCK:
+        if live is not None:
+            SIM["last_live"] = live
+        lines = list(SIM["lines"])
+        plans = _parse_json_tail(lines, "BLUE_PLAN ", limit=32)
+        configs = _parse_json_tail(lines, "BLUE_CONFIG ", limit=1)
+        exit_code = None if running else SIM["exit_code"]
+        if not running and exit_code is None and proc is not None:
+            exit_code = proc.poll()
         return {
             "running": running,
+            "finished": bool(SIM["finished"]
+                             or (not running and SIM["params"])),
             "pid": proc.pid if running else None,
             "exit_code": exit_code,
             "started": SIM["started"],
@@ -328,9 +547,13 @@ def sim_status():
             "cmd": SIM["cmd"],
             "log": SIM["log_path"],
             "lock_held": _sim_lock_held(),
-            "live": live,
-            "scores": _latest_scores(list(SIM["lines"])),
-            "log_lines": list(SIM["lines"])[-300:],
+            "live": SIM["last_live"],
+            "sim_t": sim_t,
+            "scores": _latest_scores(lines),
+            "blue_plan": plans[-1] if plans else None,
+            "blue_plan_history": plans,
+            "blue_config": configs[-1] if configs else None,
+            "log_lines": lines[-300:],
         }
 
 
@@ -431,6 +654,12 @@ def start_batch(params):
     attack = "99.0" if abs(attack_value - 99.0) < 1e-6 else \
         str(max(-1.0, min(1.0, attack_value)))
     stairs = str(max(0.0, min(1.0, _num(params, "stairs_probability", 0.0))))
+    profile_raw = str(params.get("profile", "") or "").strip() \
+        or "balanced_L2"
+    try:
+        blue_profile, profile_key = load_blue_profile(profile_raw)
+    except ValueError as exc:
+        return 400, str(exc)
     seed_base = int(_num(params, "seed_base", 240001))
     log_on = bool(params.get("log", True))
 
@@ -441,6 +670,12 @@ def start_batch(params):
     if out.exists():
         out = RESULTS / ("%s_%s" % (name, stamp))
     out.mkdir(parents=True, exist_ok=True)
+    profile_path = out / "blue_profile.json"
+    try:
+        profile_path.write_text(json.dumps(
+            blue_profile, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        return 500, "写入蓝方 profile 失败：%s" % exc
     log_path = out / "console.log" if log_on else None
     log_handle = None
     if log_path is not None:
@@ -457,6 +692,7 @@ def start_batch(params):
         "--performance-min", str(perf_min),
         "--performance-max", str(perf_max),
         "--blue-stairs-probability", stairs,
+        "--blue-profile-file", str(profile_path),
         "--out", str(out),
     ]
     if seeds:
@@ -487,6 +723,9 @@ def start_batch(params):
                 "attack_bias": attack, "performance_min": perf_min,
                 "performance_max": perf_max, "stairs_probability": stairs,
                 "seed_base": seed_base, "log": log_on,
+                "profile": blue_profile["name"],
+                "profile_key": profile_key,
+                "profile_path": str(profile_path),
             },
         })
         BATCH["lines"].clear()
@@ -558,8 +797,6 @@ def _iter_poses():
     seen = set()
     for pattern in ("*.poses.jsonl", "poses.jsonl"):
         for poses in RESULTS.rglob(pattern):
-            if CONSOLE_DIR in poses.parents:
-                continue
             resolved = poses.resolve()
             if resolved in seen:
                 continue
@@ -579,15 +816,20 @@ def scan_records(query="", days=0, anomaly_only=False, limit=200):
             relative = str(poses)
         batch = relative.split("/")[0] if "/" in relative else ""
         result = _read_json(poses.with_name("result.json")) or {}
+        if not result:
+            result = _read_json(poses.with_name(
+                poses.name.replace(".poses.jsonl", ".result.json"))) or {}
         episode = result.get("episode")
         if episode is None:
             match = re.search(r"ep_(\d+)", relative)
             episode = int(match.group(1)) if match else None
         try:
-            mtime = max(
-                poses.stat().st_mtime,
-                poses.with_name("result.json").stat().st_mtime
-                if poses.with_name("result.json").exists() else 0.0)
+            extra = poses.with_name(
+                poses.name.replace(".poses.jsonl", ".result.json"))
+            mtime = poses.stat().st_mtime
+            for candidate in (poses.with_name("result.json"), extra):
+                if candidate.exists():
+                    mtime = max(mtime, candidate.stat().st_mtime)
         except OSError:
             mtime = 0.0
         rows.append({
@@ -622,6 +864,38 @@ def scan_records(query="", days=0, anomaly_only=False, limit=200):
     total = len(rows)
     return {"records": rows[:max(1, limit)], "total": total,
             "root": str(RESULTS)}
+
+
+def list_sim_logs(limit=200):
+    """列出控制台保存的仿真/批量日志，供“调试记录”页直接打开。"""
+    rows = []
+    for path in CONSOLE_DIR.glob("sim_*.log"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rows.append({
+            "name": path.name, "kind": "sim", "size": stat.st_size,
+            "has_poses": path.with_name(
+                path.name.replace(".log", ".poses.jsonl")).exists(),
+            "mtime": stat.st_mtime,
+            "mtime_str": datetime.fromtimestamp(stat.st_mtime).strftime(
+                "%m-%d %H:%M:%S"),
+        })
+    for path in RESULTS.glob("*/console.log"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rows.append({
+            "name": "%s/console.log" % path.parent.name,
+            "kind": "batch", "size": stat.st_size,
+            "mtime": stat.st_mtime,
+            "mtime_str": datetime.fromtimestamp(stat.st_mtime).strftime(
+                "%m-%d %H:%M:%S"),
+        })
+    rows.sort(key=lambda row: row["mtime"], reverse=True)
+    return {"logs": rows[:max(1, limit)], "total": len(rows)}
 
 
 def _record_by_id(ident):
@@ -905,7 +1179,8 @@ a{color:var(--blue)}
     <select id="sim_mode"><option value="once">只跑一局</option>
     <option value="loop">持续测试（自动重开）</option></select></div>
   <div class="field"><label>时长 (s)</label>
-    <input id="sim_seconds" type="number" value="180" min="20" max="900"></div>
+    <input id="sim_seconds" type="number" value="180" min="20" max="900"
+      title="到达该时长后自动结束本局；控制台会保留终局比分、蓝方计划与日志"></div>
   <div class="field"><label>蓝方 seed（空=随机，会与下方参数折叠）</label>
     <input id="sim_seed" placeholder="如 271301"></div>
   <div class="field"><label>performance min</label>
@@ -916,21 +1191,44 @@ a{color:var(--blue)}
     <input id="sim_attack" type="number" step="0.05" value="99.0"></div>
   <div class="field"><label>楼梯概率</label>
     <input id="sim_stairs" type="number" step="0.05" value="0.0"></div>
+  <div class="field"><label>蓝方 profile</label>
+    <select id="sim_profile" onchange="updateProfileDesc('sim')">
+      <option value="balanced_L2">均衡 L2（balanced_L2）</option>
+      <option value="law_racer">抢法流（law_racer）</option>
+      <option value="L2_double">L2 双塔（L2_double）</option>
+      <option value="sniper">顶塔狙击（sniper）</option>
+      <option value="flip_hunter">翻顶猎人（flip_hunter）</option>
+      <option value="fortress">堡垒（fortress）</option>
+      <option value="endgame_top">终局囤顶（endgame_top）</option>
+      <option value="denier">封锁者（denier）</option>
+      <option value="custom">自定义 JSON（custom）</option>
+    </select></div>
+  <div class="field" style="grid-column:span 2"><label>自定义 profile JSON（选 custom 时使用）</label>
+    <textarea id="sim_profile_json" rows="3"
+      placeholder='{"name":"custom","law":{"anchor":"L2","partner":"L1_PRIV"},"attack":{"flip_rate":0.4}}'></textarea></div>
+  <div class="muted" id="sim_profile_desc" style="grid-column:span 2;font-size:12px;line-height:1.6"></div>
   <div class="field"><label>界面</label>
     <label class="check"><input id="sim_gui" type="checkbox"> Gazebo 3D GUI</label>
   </div>
   <div class="field"><label>日志</label>
-    <label class="check"><input id="sim_log" type="checkbox" checked>
-    保存日志文件</label></div>
+    <label class="check"><input id="sim_log" type="checkbox" checked
+      title="保存完整输出，并以 5 Hz 记录位姿轨迹；结束后可在调试记录中回放">
+    保存日志与回放轨迹</label></div>
 </div>
 <div class="actions">
   <button class="primary" onclick="startSim()">启动仿真</button>
   <button class="danger" onclick="stopSim()">停止仿真</button>
+  <button class="ghost" onclick="window.open('/api/sim/log','_blank')">
+    日志文件</button>
   <button class="ghost" onclick="window.open('//'+location.hostname+':8765/','_blank')">
     实时地图</button>
 </div>
 <div class="status" id="sim_status">—</div>
+<div class="muted" id="sim_log_path" style="font-size:12px;line-height:1.6"></div>
 <div class="metrics" id="sim_metrics"></div>
+<div class="kv" id="sim_plan_kv"></div>
+<div class="muted" id="sim_profile_live" style="font-size:12px;line-height:1.7;margin-top:6px"></div>
+<pre class="log" id="sim_plan_view">（等待蓝方计划…）</pre>
 <pre class="log" id="sim_log_view">（暂无输出）</pre>
 </section>
 
@@ -957,17 +1255,37 @@ a{color:var(--blue)}
     <input id="bat_attack" type="number" step="0.05" value="99.0"></div>
   <div class="field"><label>楼梯概率</label>
     <input id="bat_stairs" type="number" step="0.05" value="0.0"></div>
+  <div class="field"><label>蓝方 profile</label>
+    <select id="bat_profile" onchange="updateProfileDesc('bat')">
+      <option value="balanced_L2">均衡 L2（balanced_L2）</option>
+      <option value="law_racer">抢法流（law_racer）</option>
+      <option value="L2_double">L2 双塔（L2_double）</option>
+      <option value="sniper">顶塔狙击（sniper）</option>
+      <option value="flip_hunter">翻顶猎人（flip_hunter）</option>
+      <option value="fortress">堡垒（fortress）</option>
+      <option value="endgame_top">终局囤顶（endgame_top）</option>
+      <option value="denier">封锁者（denier）</option>
+      <option value="custom">自定义 JSON（custom）</option>
+    </select></div>
+  <div class="field" style="grid-column:span 2"><label>自定义 profile JSON（选 custom 时使用）</label>
+    <textarea id="bat_profile_json" rows="3"
+      placeholder='{"name":"custom","law":{"anchor":"L1_PUB"},"attack":{"flip_rate":0.6}}'></textarea></div>
+  <div class="muted" id="bat_profile_desc" style="grid-column:span 2;font-size:12px;line-height:1.6"></div>
   <div class="field"><label>批次名（可选）</label>
     <input id="bat_name" placeholder="console_batch_时间戳"></div>
   <div class="field"><label>日志</label>
-    <label class="check"><input id="bat_log" type="checkbox" checked>
+    <label class="check"><input id="bat_log" type="checkbox" checked
+      title="把批量测试的控制台输出写入批次目录下的 console.log">
     保存日志文件</label></div>
 </div>
 <div class="actions">
   <button class="primary" onclick="startBatch()">开始批量测试</button>
   <button class="danger" onclick="stopBatch()">停止</button>
+  <button class="ghost" onclick="window.open('/api/batch/log','_blank')">
+    日志文件</button>
 </div>
 <div class="status" id="bat_status">—</div>
+<div class="muted" id="bat_log_path" style="font-size:12px;line-height:1.6"></div>
 <div class="metrics" id="bat_metrics"></div>
 <pre class="log" id="bat_log_view">（暂无输出）</pre>
 </section>
@@ -992,8 +1310,16 @@ a{color:var(--blue)}
 <tbody id="rec_body"><tr><td colspan="8" class="muted">点击“搜索”加载记录</td></tr></tbody>
 </table></div>
 <div class="small muted" style="margin-top:6px">
+单局仿真勾选“保存日志与回放轨迹”后，结束后会自动出现在上表，可直接回放；
+批次测试的每局本来就带位姿轨迹。</div>
+<div class="small muted" style="margin-top:6px">
 2D 回放为只读播放器；需要 Gazebo 3D 复现时使用
 <code>bash tools/replay_episode.sh &lt;seed&gt;</code>。</div>
+<details id="rec_log_box" style="margin-top:10px">
+<summary class="muted">历史日志（缺少位姿轨迹，不能回放）</summary>
+<div class="status" id="rec_log_status">—</div>
+<div id="rec_log_list" class="muted" style="font-size:12px;line-height:1.9"></div>
+</details>
 </section>
 
 <section class="card wide"><h2>LAYA 决策面板
@@ -1024,6 +1350,61 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;',
   '>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function numVal(id,def){const v=parseFloat($(id).value);return isNaN(v)?def:v;}
 function intVal(id,def){const v=parseInt($(id).value,10);return isNaN(v)?def:v;}
+function profileValue(sel,area){
+  const name=$(sel).value;
+  if(name!=='custom')return name;
+  const text=$(area).value.trim();
+  return text||'{"name":"custom"}';
+}
+let PROFILE_CATALOG=[];
+async function loadProfileCatalog(){
+  try{
+    const data=await getJSON('/api/profiles');
+    PROFILE_CATALOG=data.profiles||[];
+    for(const [selId,areaId] of [['sim_profile','sim_profile_json'],
+                                 ['bat_profile','bat_profile_json']]){
+      const sel=$(selId);if(!sel)continue;
+      const cur=sel.value;
+      sel.innerHTML=PROFILE_CATALOG.map(p=>
+        '<option value="'+esc(p.key)+'">'+esc(p.label)+'（'+esc(p.key)+'）</option>'
+      ).join('');
+      if([...sel.options].some(o=>o.value===cur))sel.value=cur;
+    }
+    updateProfileDesc('sim');updateProfileDesc('bat');
+  }catch(e){}
+}
+function updateProfileDesc(which){
+  const sel=$(which==='sim'?'sim_profile':'bat_profile');
+  const out=$(which==='sim'?'sim_profile_desc':'bat_profile_desc');
+  if(!sel||!out)return;
+  const info=PROFILE_CATALOG.find(p=>p.key===sel.value);
+  out.textContent=info?info.desc:'';
+}
+function lawText(v){return {L1_PUB:'L1 公共塔',L1_PRIV:'L1 专属塔',L2:'L2 塔'}[v]||v||'-';}
+function topTimingText(v){
+  return {early:'尽早封顶',late:'终局封顶',by_owner:'按塔归属封顶'}[v]||v||'-';}
+function profileExplain(p){
+  if(!p)return '';
+  const law=p.law||{},st=p.stone||{},b=p.build||{},top=p.top||{},
+        a=p.attack||{},c=p.contest||{},lg=p.logistics||{},sch=p.scheduler||{};
+  return [
+    '保护法：锚点 '+lawText(law.anchor)+' / 搭档 '+lawText(law.partner)+
+      ' / 兜底 '+lawText(law.fallback),
+    '石头：延迟 '+(st.delay_min??'-')+'–'+(st.delay_max??'-')+' s，'+
+      (st.commit?'到点必抢':'先收尾再抢'),
+    '建塔：专属权重 '+b.w_home_private+' / 公共L1 '+b.w_public_l1+
+      ' / L2 '+b.w_public_l2+'，同时最多 '+b.max_open+' 座',
+    '塔顶：'+topTimingText(top.timing)+'，预留 '+top.reserve+
+      ' 座，回抢权重 '+top.reflip,
+    '攻击：翻顶率 '+a.flip_rate+'，抢二层 '+a.steal_2layer+
+      '，剩余 >'+a.min_remaining+' s 才出手',
+    '物流：装载 '+(lg.load_pref>=3?'最多 3 件':'2 件')+
+      '，混合容忍 '+lg.mixed_trip+'，缓冲 '+lg.buffer_target+
+      ' 件，囤顶 '+lg.top_hoard,
+    '调度：重规划 '+sch.replan_period+' s，终局 λ '+sch.lambda_end+
+      (c.claim_empty>0?'，抢空位权重 '+c.claim_empty:'')
+  ].join(' · ');
+}
 function autoScroll(el){el.scrollTop=el.scrollHeight;}
 
 async function post(path,body){
@@ -1045,6 +1426,7 @@ function simParams(){return {backend:$('sim_backend').value,
   performance_max:numVal('sim_pmax',1.75),
   attack_bias:$('sim_attack').value.trim()||'99.0',
   stairs_probability:numVal('sim_stairs',0),
+  profile:profileValue('sim_profile','sim_profile_json'),
   gui:$('sim_gui').checked,log:$('sim_log').checked};}
 async function startSim(){
   try{const r=await post('/api/sim/start',simParams());
@@ -1059,30 +1441,77 @@ async function stopSim(){
 function setPill(text,cls){const p=$('pill');p.textContent=text;p.className='pill '+(cls||'');}
 async function refreshSim(){
   try{const s=await getJSON('/api/sim/status');
+    if(SIM_WAS_RUNNING&&!s.running) loadRecords();
+    SIM_WAS_RUNNING=!!s.running;
     if(s.running){setPill('仿真运行中','on');
       $('sim_status').textContent='pid '+(s.pid||'-')+' · 已运行 '+s.uptime+
         ' s · 后端 '+(s.params.backend||'-')+
         ' · 种子 '+(s.params.effective_seed??'-')+
+        ' · profile '+(s.params.profile||'-')+
         (s.params.mode==='loop'?' · 持续测试':' · 单局')+
         (s.params.gui?' · GUI':' · 无界面');
+    }else if(s.finished){setPill('本局已结束','off');
+      $('sim_status').textContent='本局已结束'+
+        (s.params&&s.params.seconds?'（'+s.params.seconds+' s）':'')+
+        ' · profile '+((s.params&&s.params.profile)||'-')+
+        (s.exit_code!==null&&s.exit_code!==undefined?
+          ' · 退出码 '+s.exit_code:'');
     }else if(s.lock_held){setPill('外部实例占用','busy');
       $('sim_status').textContent='检测到 .br_sim.launch.lock 被其他进程占用';
     }else{setPill('空闲','off');
       $('sim_status').textContent='未运行'+(s.exit_code!==null&&s.exit_code!==undefined?
         '（上次退出码 '+s.exit_code+'）':'');}
     if(s.log) $('sim_status').textContent+=' · 日志 '+s.log;
+    if(s.params&&s.params.log===false){
+      $('sim_log_path').textContent='本次启动未勾选“保存日志文件”';
+    }else if(s.log){
+      $('sim_log_path').innerHTML='日志文件：<code>'+esc(s.log)+'</code>'+
+        (s.finished?'（已保存）':'（写入中）')+
+        ' · <a href="/api/sim/log" target="_blank">打开</a>';
+    }else{
+      $('sim_log_path').textContent='';
+    }
     const live=s.live||{};const m=[];
     const sc=s.scores||{};
     if(sc.red!==null&&sc.red!==undefined||sc.blue!==null&&sc.blue!==undefined){
       m.push('<span>我方 <b>'+(sc.red??'-')+'</b> / 对方 <b>'+
         (sc.blue??'-')+'</b></span>');}
-    if(live.t!==undefined)m.push('<span>时间 <b>'+Number(live.t).toFixed(1)+'</b> s</span>');
+    const gameT=(s.finished&&s.params&&s.params.seconds!=null)
+      ?Number(s.params.seconds)
+      :((s.sim_t!==null&&s.sim_t!==undefined)?s.sim_t:live.t);
+    if(gameT!==undefined)m.push('<span>时间 <b>'+Number(gameT).toFixed(1)+'</b> s</span>');
     if(live.score!==undefined)m.push('<span>估算得分 <b>'+live.score+'</b></span>');
     if(live.br&&live.br.length)m.push('<span>红BR <b>'+
       live.br.slice(0,2).map(v=>Number(v).toFixed(2)).join(', ')+'</b></span>');
     if(live.blue_br&&live.blue_br.length)m.push('<span>蓝BR <b>'+
       live.blue_br.slice(0,2).map(v=>Number(v).toFixed(2)).join(', ')+'</b></span>');
     $('sim_metrics').innerHTML=m.join('');
+    const p=s.blue_plan;
+    if(p){
+      const kv=[];
+      kv.push('<span>阶段 <b>'+esc(p.phase||'-')+'</b></span>');
+      kv.push('<span>动作 <b>'+esc(p.kind||'-')+'</b></span>');
+      if(p.target)kv.push('<span>目标 <b>'+esc(p.target)+'</b></span>');
+      if(p.need)kv.push('<span>缺层 <b>'+esc(p.need)+'</b></span>');
+      if(p.eta!==undefined)kv.push('<span>ETA <b>'+p.eta+'</b> s</span>');
+      if(p.staged!==undefined)kv.push('<span>缓冲 <b>'+p.staged+'</b></span>');
+      kv.push('<span>保护法 <b>'+(p.law?'已满足':'未满足')+'</b></span>');
+      if(p.stone)kv.push('<span>石头 <b>已拿</b></span>');
+      if(p.stone_lost)kv.push('<span>石头 <b>对方</b></span>');
+      $('sim_plan_kv').innerHTML=kv.join('');
+    }
+    const cfg=s.blue_config;
+    $('sim_profile_live').textContent=(cfg&&cfg.profile)?
+      ('实际生效：'+profileExplain(cfg.profile)):'';
+    if(s.blue_plan_history&&s.blue_plan_history.length){
+      $('sim_plan_view').textContent=s.blue_plan_history.slice(-14).map(x=>
+        't='+x.t+'s  '+x.phase+'  '+x.kind+
+        (x.target?'  '+x.target:'')+(x.need?'  '+x.need:'')+
+        (x.eta!==undefined?'  eta='+x.eta:'')+
+        (x.value!==undefined?'  v='+x.value:'')+
+        (x.staged!==undefined?'  buf='+x.staged:'')
+      ).join('\n');
+    }
     const view=$('sim_log_view');
     view.textContent=(s.log_lines||[]).join('\n')||'（暂无输出）';
     autoScroll(view);
@@ -1097,6 +1526,7 @@ function batchParams(){return {episodes:intVal('bat_episodes',10),
   performance_max:numVal('bat_pmax',1.75),
   attack_bias:$('bat_attack').value.trim()||'99.0',
   stairs_probability:numVal('bat_stairs',0),
+  profile:profileValue('bat_profile','bat_profile_json'),
   name:$('bat_name').value.trim(),log:$('bat_log').checked};}
 async function startBatch(){
   try{const r=await post('/api/batch/start',batchParams());
@@ -1112,9 +1542,16 @@ async function refreshBatch(){
   try{const s=await getJSON('/api/batch/status');
     const done=s.progress.length, total=s.params&&s.params.episodes||'-';
     $('bat_status').textContent=(s.running?'运行中 pid '+s.pid:'已结束')+
+      ' · profile '+((s.params&&s.params.profile)||'-')+
       ' · 完成 '+done+'/'+total+(s.out?' · '+s.out:'')+
       (s.mean?' · running mean red '+s.mean.red.toFixed(1)+
         ' / 胜率 '+s.mean.red_win.toFixed(1)+'%':'');
+    if(s.log){
+      $('bat_log_path').innerHTML='日志文件：<code>'+esc(s.log)+'</code> · '+
+        '<a href="/api/batch/log" target="_blank">打开</a>';
+    }else{
+      $('bat_log_path').textContent='';
+    }
     const m=s.summary;const parts=[];
     if(m&&m.red_score)parts.push('<span>红分 mean <b>'+
       Number(m.red_score.mean).toFixed(1)+'</b> (p50 '+m.red_score.p50+')</span>');
@@ -1133,7 +1570,26 @@ async function refreshBatch(){
 }
 
 let RECORDS={};
+let SIM_WAS_RUNNING=false;
+async function loadSimLogs(){
+  try{
+    const d=await getJSON('/api/logs?limit=500');
+    const legacy=d.logs.filter(l=>!l.has_poses);
+    const box=$('rec_log_box'), list=$('rec_log_list');
+    if(!legacy.length){box.style.display='none';list.textContent='';return;}
+    box.style.display='';
+    $('rec_log_status').textContent='共 '+legacy.length+
+      ' 个历史日志（无位姿轨迹，不能回放）';
+    list.innerHTML=legacy.map(l=>
+      '<a href="/api/log?name='+encodeURIComponent(l.name)+
+      '" target="_blank">'+esc(l.name)+'</a> '+
+      '<span class="muted">'+esc(l.mtime_str)+' · '+
+      (l.size/1024).toFixed(1)+' KB</span>'
+    ).join('<br>');
+  }catch(e){$('rec_log_status').textContent='日志列表加载失败：'+e.message;}
+}
 async function loadRecords(){
+  loadSimLogs();
   try{$('rec_status').textContent='搜索中…';
     const q=new URLSearchParams({q:$('rec_q').value.trim(),
       days:String(intVal('rec_days',0)),limit:String(intVal('rec_limit',100)),
@@ -1291,6 +1747,8 @@ async function pickLaya(val){
 }
 
 $('where').textContent=location.origin;
+loadProfileCatalog();
+loadSimLogs();
 refreshSim();refreshBatch();refreshLaya();
 setInterval(refreshSim,1000);
 setInterval(refreshBatch,1500);
@@ -1351,6 +1809,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._text(200, HTML, "text/html; charset=utf-8")
         if parsed.path == "/api/sim/status":
             return self._json(200, sim_status())
+        if parsed.path == "/api/sim/log":
+            status, text = _serve_log(SIM["log_path"])
+            return self._text(status, text)
+        if parsed.path == "/api/batch/log":
+            status, text = _serve_log(BATCH["log_path"])
+            return self._text(status, text)
+        if parsed.path == "/api/logs":
+            try:
+                limit = int(query.get("limit", ["200"])[0] or 200)
+            except ValueError:
+                limit = 200
+            return self._json(200, list_sim_logs(limit))
+        if parsed.path == "/api/log":
+            name = query.get("name", [""])[0]
+            if not re.fullmatch(
+                    r"(?:sim_[0-9_]+\.log|[A-Za-z0-9_.-]+/console\.log)",
+                    name):
+                return self._text(404, "无效的日志文件名")
+            target = (CONSOLE_DIR / name) if name.startswith("sim_") \
+                else (RESULTS / name)
+            try:
+                target.resolve().relative_to(RESULTS.resolve())
+            except ValueError:
+                return self._text(404, "无效的日志路径")
+            status, text = _serve_log(str(target))
+            return self._text(status, text)
+        if parsed.path == "/api/profiles":
+            return self._json(200, {"profiles": blue_preset_catalog()})
         if parsed.path == "/api/batch/status":
             return self._json(200, batch_status())
         if parsed.path == "/api/laya":

@@ -65,6 +65,11 @@ class BrDecision(Node):
         self.declare_parameter("decide_period", DECIDE_PERIOD)
         self.declare_parameter("laya_device", "cuda")
         self.declare_parameter("lessons_path", "")
+        # 训练好的价值函数权重（`python -m br_sim.rl.export` 产物）。
+        # backend:=value 时生效；权重缺失会自动退回规则基线。
+        self.declare_parameter(
+            "model_path", os.environ.get("NUWA_VALUE_WEIGHTS", ""))
+        self.declare_parameter("value_alpha", 0.5)
         # 只用于 Web 控制台调试面板：设置后每次决策写一份 JSON 快照。
         # 默认关闭，不改变决策与仿真行为。
         self.declare_parameter(
@@ -74,7 +79,9 @@ class BrDecision(Node):
         self.backend = build_decision_backend(
             self.get_parameter("backend").value,
             device=self.get_parameter("laya_device").value,
-            lessons_path=self.get_parameter("lessons_path").value)
+            lessons_path=self.get_parameter("lessons_path").value,
+            weights=self.get_parameter("model_path").value,
+            alpha=float(self.get_parameter("value_alpha").value))
         self.period = float(self.get_parameter("decide_period").value)
         self.snapshot_path = str(
             self.get_parameter("snapshot_path").value or "")
@@ -91,6 +98,8 @@ class BrDecision(Node):
         self.pending_scan = None
         self.pending_scan_at = 0.0
         self.last_scan_group = None
+        # 首局起步在地面：还没上过 L1 前只允许“上 L1”这一个动作。
+        self.ever_l1 = False
 
         self.create_subscription(String, "/%s/obs" % self.robot,
                                  self._on_obs, 10)
@@ -251,6 +260,16 @@ class BrDecision(Node):
                             tower.get("blocking_scored_towers", [])
                             if tower else []),
                         **meta})
+
+        # 硬规则：BR 还没上过 L1 时，唯一合法动作是沿坡道上 L1。
+        # 起步/重试阶段在地面，任何观察、放置、等待都应该被排除。
+        if (str((obs.get("robot") or {}).get("level") or "") == "ground"
+                and not self.ever_l1):
+            add("GOTO_ZONE",
+                "Not on L1 yet. The only legal action is to drive up the "
+                "ramp to the L1 transfer stand; do not scan, place or wait.",
+                1000.0, {"zone": "TRANSFER"})
+            return out
 
         if carried == "stone":
             add("DELIVER_STONE",
@@ -734,6 +753,19 @@ class BrDecision(Node):
         cands = self.candidates(obs)
         if not cands:
             return
+        # 硬规则：BR 还没上过 L1 时，唯一合法动作是沿坡道上去。
+        # 落地/重试阶段也不允许先去扫描或原地等待。
+        robot_level = str((obs.get("robot") or {}).get("level") or "")
+        if robot_level in ("L1", "L2"):
+            self.ever_l1 = True
+        elif not self.ever_l1:
+            climb = next(
+                (c for c in cands
+                 if c["op"] == "GOTO_ZONE"
+                 and str((c.get("args") or {}).get("zone") or "").upper()
+                 == "TRANSFER"), None)
+            if climb is not None:
+                cands = [climb]
         if self.hold_streak >= 2:
             non_hold = [c for c in cands if c["op"] != "HOLD"]
             if non_hold:
@@ -791,7 +823,7 @@ class BrDecision(Node):
             "op": c["op"], "utility": round(float(c["utility"]), 2),
             "args": c["args"]} for c in pool]
         pool_mode = "strict"
-        if self.backend.name == "laya" and len(pool) < 6:
+        if self.backend.name in ("laya", "value") and len(pool) < 6:
             # 规划层有时只留一个硬优先动作（取料/锚塔），LAY A 就退化成
             # 给规划盖章。把其余合法候选一起交给模型排序；硬优先动作仍
             # 排在最前，并继续由提示词明确约束（如“有料必须先取”）。
