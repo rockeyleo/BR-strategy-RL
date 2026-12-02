@@ -68,5 +68,11 @@ value 与 heuristic 出现的是同一批执行层问题：`place_occupied → f
 - `checks.csv`：value 局推理条数、fallback、stall、HOLD 统计
 - `logs/*.txt`：每局 stdout 摘要（原始逐局 ROS 日志较大，未入库）
 
-复现说明：权重文件（`*.npz`）、训练目录（`runs/`）与逐局仿真日志（`results/`）
-按仓库 `.gitignore` 约定不入库，需在本地按上文命令重新生成。
+权重已随仓库提供（`git add -f` 绕过 `.gitignore`）：
+
+- `runs/aligned_v6/value_policy.npz`：运行时推理权重（numpy，无 torch 依赖）
+- `runs/aligned_v6/value_policy.npz.json`：导出元数据（维度、步数、来源 checkpoint）
+- `runs/aligned_v6/best.pt`：训练最优检查点（可用于续训或重新导出）
+- `runs/aligned_v6/run_config.json`：训练配置
+
+`results/` 下的逐局 ROS 日志仍按 `.gitignore` 约定不入库，按上文命令重新生成即可。

@@ -1,0 +1,26 @@
+{
+  "state_dim": 276,
+  "cand_dim": 39,
+  "hidden": 256,
+  "steps": 28508160,
+  "update": 1160,
+  "source": "/home/closure/dev/BR-strategy-RL/runs/aligned_v6/best.pt",
+  "keys": [
+    "cand_encoder__0__bias",
+    "cand_encoder__0__weight",
+    "cand_encoder__2__bias",
+    "cand_encoder__2__weight",
+    "q_head__0__bias",
+    "q_head__0__weight",
+    "q_head__2__bias",
+    "q_head__2__weight",
+    "state_encoder__0__bias",
+    "state_encoder__0__weight",
+    "state_encoder__2__bias",
+    "state_encoder__2__weight",
+    "v_head__0__bias",
+    "v_head__0__weight",
+    "v_head__2__bias",
+    "v_head__2__weight"
+  ]
+}
