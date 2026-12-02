@@ -24,6 +24,7 @@ class TestFastEnv(unittest.TestCase):
         tid = "L1_SW"
         env._observe_tower(tid)
         seq = [
+            A.Action(A.GOTO_TRANSFER),
             A.Action(A.PICK, item="base"),
             A.Action(A.PLACE_TOWER, tid, "base"),
             A.Action(A.PICK, item="base"),
@@ -32,8 +33,11 @@ class TestFastEnv(unittest.TestCase):
             A.Action(A.PLACE_TOWER, tid, "top"),
         ]
         for action in seq:
-            self.assertIn(action, env.legal_actions(), action.describe())
-            _state, _reward, _done, info = env.step(action)
+            for _ in range(20):
+                self.assertIn(action, env.legal_actions(), action.describe())
+                _state, _reward, _done, info = env.step(action)
+                if not info["failed"]:
+                    break
             self.assertFalse(info["invalid"], action.describe())
         self.assertEqual(env.towers[tid].stack, ["base", "mid"])
         self.assertEqual(env.towers[tid].top, "red")
@@ -80,13 +84,29 @@ class TestFastEnv(unittest.TestCase):
         env.blue.next_t = 1e9
         env.t = 5.0
         tid = "L1_SW"
-        _s, fresh, _d, _i = env.step(A.Action(A.OBSERVE_TOP, tid))
+        # 存在性传感器会免费给出“有塔顶”，颜色仍要靠相机：这里验证
+        # 首次相机确认颜色比已经看过一次多拿信息奖励。
+        env.towers[tid].stack = ["base", "mid"]
+        env.towers[tid].top = "red"
+        env.step(A.Action(A.GOTO_TRANSFER))
+        fresh = 0.0
+        for _ in range(20):
+            _s, fresh, _d, info = env.step(A.Action(A.OBSERVE_TOP, tid))
+            if not info["failed"]:
+                break
 
         env2 = FastEnv(horizon=60.0, seed=3, style="balanced")
         env2.blue.next_t = 1e9
         env2.t = 5.0
+        env2.towers[tid].stack = ["base", "mid"]
+        env2.towers[tid].top = "red"
+        env2.step(A.Action(A.GOTO_TRANSFER))
         env2._observe_tower(tid)
-        _s, known, _d, _i = env2.step(A.Action(A.OBSERVE_TOP, tid))
+        known = 0.0
+        for _ in range(20):
+            _s, known, _d, info = env2.step(A.Action(A.OBSERVE_TOP, tid))
+            if not info["failed"]:
+                break
         self.assertGreater(fresh - known, 0.015)
 
     def test_low_confidence_penalty_is_capped(self):
@@ -109,6 +129,27 @@ class TestFastEnv(unittest.TestCase):
         # 蓝方把顶翻蓝，但红方信念必须仍是“红”，直到自己再看一次。
         env.towers[tid].top = "blue"
         self.assertEqual(env.towers[tid].seen_color, "red")
+
+    def test_look_occluded_by_nearer_tower(self):
+        env = FastEnv(horizon=180.0, seed=5, style="balanced")
+        env.blue.next_t = 1e9
+        env.pos = (-4.5, -2.75)
+        env.level = "L1"
+        env.ever_l1 = True
+        env.towers["L1_SW"].stack = ["base", "mid"]
+        env.towers["L1_P_S"].body_known = False
+        env.towers["L1_P_S"].top_known = False
+        env.towers["L1_P_S"].seen_top = False
+        # L1_SW 更高且更近，挡住到 L1_P_S 的视线。
+        self.assertTrue(env.look_blocked("L1_P_S"))
+        action = A.Action(A.LOOK_TOP, "L1_P_S")
+        self.assertNotIn(action, env.legal_actions())
+        _s, _r, _d, info = env.step(action)
+        self.assertFalse(info["invalid"])
+        # 彩色相机被挡：颜色没刷新；但 170° 存在性传感器仍在 5.5 m 内
+        # 看到了塔体，所以 top_known 会被被动置真。
+        self.assertIsNone(env.towers["L1_P_S"].seen_color)
+        self.assertFalse(env.towers["L1_P_S"].seen_top)
 
 
 def _synthetic_obs():

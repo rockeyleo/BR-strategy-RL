@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""训练好的价值函数后端：对决策层候选做 Q(s,a) 重排序。
+"""训练好的价值函数后端：在决策层给出的合法候选里取 Q 最大。
 
 模型来自 `python -m br_sim.rl.export`（纯 numpy 权重），因此运行时不需要
 torch。任何缺字段、权重损坏或数值异常都会退回规则基线，保证比赛流程不
 会因模型问题中断。
 
-排序时保留规则基线 utility 作为主干，只叠加模型给出的**相对偏好**：
-    final = utility + alpha * (q - mean(q)) * (std(utility) / std(q))
-这样硬优先/安全约束仍在 decision.py，模型只改变同一候选池内的次序。
+职责边界：合法性/硬规则由决策层过滤，本后端不再计算或混合 utility，
+只对候选执行 argmax Q。
 """
 
 import os
@@ -74,20 +73,20 @@ class ValueBackend(DecisionBackend):
     def _scores(self, obs, candidates):
         belief = RosBelief(obs, candidates)
         rows = []
-        etas = []
         indices = []
         for i, cand in enumerate(candidates):
             action = candidate_to_action(cand)
             if action is None:
                 continue
             rows.append(action)
-            etas.append(float(cand.get("eta_sec") or 8.0))
             indices.append(i)
         if not rows:
             return None, None
         state = encode_state(belief, belief.horizon).astype(np.float64)
+        # 不传 etas：让 encode_candidates 走 belief.duration，
+        # 与训练时 FastEnv.duration 保持同一套耗时模型。
         cands = encode_candidates(
-            belief, rows, belief.horizon, etas=etas).astype(np.float64)
+            belief, rows, belief.horizon).astype(np.float64)
         q = self.policy.q_values(state, cands)
         return q, indices
 
@@ -110,27 +109,15 @@ class ValueBackend(DecisionBackend):
             picked["reason"] = picked["reason"] + " | no mappable candidates"
             return picked
 
-        utility = np.array([float(c.get("utility") or 0.0)
-                            for c in candidates], dtype=np.float64)
-        final = utility.copy()
         q = np.asarray(q, dtype=np.float64)
-        spread = float(np.std(q))
-        util_spread = float(np.std(utility))
-        if spread > 1e-6 and util_spread > 1e-6:
-            shift = self.alpha * (q - q.mean()) * (util_spread / spread)
-            limit = 2.0 * util_spread
-            shift = np.clip(shift, -limit, limit)
-            final[np.asarray(indices)] += shift
-
-        best = int(np.argmax(final))
-        scale = max(1e-6, util_spread)
-        logits = (final - final.max()) / scale
+        k = int(np.argmax(q))
+        best = int(indices[k])
+        logits = q - q.max()
         prob = np.exp(np.clip(logits, -60.0, 0.0))
         prob = prob / prob.sum()
-        q_best = float(q[list(indices).index(best)]) if best in indices else 0.0
         return {
             "id": candidates[best]["id"],
-            "confidence": float(prob[best]),
-            "reason": "value: utility %.1f + alpha %.2f * q(%.2f)"
-                      % (utility[best], self.alpha, q_best),
+            "confidence": float(prob[k]),
+            "reason": "value: argmax q(%.2f) over %d legal"
+                      % (float(q[k]), len(indices)),
         }

@@ -110,6 +110,7 @@ class BrLlc(Node):
                 "top_presence_recheck_sec").value))
 
         self.gz = GzBridge(self.world)
+        self._wall_t0 = time.time()
         self.lock = threading.Lock()
         self.rng = random.Random(7)
 
@@ -124,7 +125,7 @@ class BrLlc(Node):
         self._opponents = {}
         self._opponents_at = 0.0
         self._yield_pass_until = 0.0
-        self.camera_last_change = time.time()
+        self.camera_last_change = 0.0
         self.carried = None
         self.carry_type = "none"
         self.carry_roll = 0.0
@@ -144,8 +145,10 @@ class BrLlc(Node):
 
         self.score = 0
         self.penalty = {"total": 0, "last": None, "by_op": {}, "events": []}
-        self.wall_t0 = time.time()
-        self.last_progress = time.time()
+        # 本局计时全部用仿真时间（见 _now）；仿真时间从 0 开始，
+        # 因此起点直接记为 0，避免节点先于 gz 启动时产生负的 elapsed。
+        self.wall_t0 = 0.0
+        self.last_progress = 0.0
         self.stall_mark = 0.0
         self.tower_memory = {}    # tower_id -> 最近一次感知快照
         self.flip_cooldown_until = {}
@@ -182,6 +185,13 @@ class BrLlc(Node):
                self.tr_cycle_sec))
 
     # ------------------------------------------------------------ 位姿输出
+    def _now(self):
+        """统一的计时基准：优先用仿真时间，未就绪时退回本进程墙钟。"""
+        st = self.gz.sim_time()
+        if st is not None:
+            return st
+        return time.time() - self._wall_t0
+
     def _items(self):
         with self.lock:
             x, y, z = self.pos
@@ -232,7 +242,7 @@ class BrLlc(Node):
             self.penalty["total"] += 1
             self.penalty["last"] = tag
             self.penalty["by_op"][tag] = self.penalty["by_op"].get(tag, 0) + 1
-            self.penalty["events"].append({"t": round(time.time(), 1),
+            self.penalty["events"].append({"t": round(self._now(), 1),
                                            "tag": tag})
             self.penalty["events"] = self.penalty["events"][-20:]
         self.pub_pen.publish(String(data=json.dumps(
@@ -242,7 +252,7 @@ class BrLlc(Node):
 
     # ------------------------------------------------------------ 移动
     def _check_deadline(self):
-        if time.time() > self.deadline:
+        if self._now() > self.deadline:
             raise TimeoutError("指令超时")
 
     def _rotate_to(self, yaw, world_blocks=None):
@@ -272,7 +282,7 @@ class BrLlc(Node):
                     raise RuntimeError("载物旋转接触场地：%s" % contact)
             with self.lock:
                 self.yaw = yaw_i
-                self.camera_last_change = time.time()
+                self.camera_last_change = self._now()
             time.sleep(duration / steps)
 
     def _raise_cargo_clearance(self, step=0.18):
@@ -282,42 +292,6 @@ class BrLlc(Node):
                 self.carry_dz = min(1.20, self.carry_dz + step)
             if self.carried_extra:
                 self.extra_dz = min(1.55, self.extra_dz + step)
-
-    def _back_off(self):
-        """载物救场：抬高并沿车尾方向短距离退出接触区。"""
-        if not (self.carried or self.carried_extra):
-            return False
-        with self.lock:
-            sx, sy, sz = self.pos
-            yaw = self.yaw
-        level = L.level_from_z(sz)
-        target_x = max(-5.10, min(5.10, sx - math.cos(yaw) * 0.45))
-        target_y = max(-5.10, min(5.10, sy - math.sin(yaw) * 0.45))
-        world_blocks = {
-            name: p for name, p in self.gz.poses().items()
-            if (L.is_game_block(name) or name == "stone_ball")
-            and name not in (self.carried, self.carried_extra)
-        }
-        for k in range(1, 9):
-            a = k / 8.0
-            x = sx + (target_x - sx) * a
-            y = sy + (target_y - sy) * a
-            if not level_walkable(x, y, level):
-                break
-            contact = self._carry_contact(x, y, sz, yaw, world_blocks)
-            for _ in range(3):
-                if contact is None:
-                    break
-                self._raise_cargo_clearance()
-                contact = self._carry_contact(x, y, sz, yaw, world_blocks)
-            if contact is not None:
-                break
-            with self.lock:
-                self.pos = [x, y, sz]
-                self.camera_last_change = time.time()
-            time.sleep(0.04)
-        self.get_logger().info("载物后退恢复至 %.2f,%.2f" % (target_x, target_y))
-        return True
 
     def _rotate_camera_to(self, yaw):
         """只转动塔顶相机云台，不改变车体朝向。"""
@@ -329,57 +303,16 @@ class BrLlc(Node):
         for i in range(1, steps + 1):
             with self.lock:
                 self.camera_yaw = norm_angle(start + delta * i / steps)
-                self.camera_last_change = time.time()
+                self.camera_last_change = self._now()
             time.sleep(CAMERA_TURN_SEC / steps)
 
     def _dwell_observation(self):
         """云台对准后稳定停留 3 秒，期间允许被交接活动打断。"""
-        t_end = time.time() + TOP_OBSERVATION_DWELL_SEC
-        while time.time() < t_end:
+        t_end = self._now() + TOP_OBSERVATION_DWELL_SEC
+        while self._now() < t_end:
             if self._transfer_activity_visible():
                 raise ObservationPreempted("观察停留期间交接区出现活动")
             time.sleep(0.10)
-
-    def _scan_camera(self, tower_ids):
-        """车体不动，只依次观察给定且已确认存在的塔。"""
-        targets = [
-            L.TOWER_BY_ID[tower_id] for tower_id in tower_ids
-            if tower_id in L.TOWER_BY_ID]
-        if not targets:
-            self.get_logger().warn("SCAN 没有有效的已知塔目标")
-            return False
-        with self.lock:
-            sx, sy = self.pos[0], self.pos[1]
-        for tower in targets:
-            camera_yaw = math.atan2(tower["y"] - sy, tower["x"] - sx)
-            self._rotate_camera_to(camera_yaw)
-            self._dwell_observation()
-            self._tick_obs()
-        self.get_logger().info(
-            "定向扫描完成：%s" % ",".join(t["id"] for t in targets))
-        return True
-
-    def _scan_here(self, tower_ids=None, raise_camera=True):
-        """原地观察：抬起云台/传感器高度，再依次转动相机看指定塔顶。
-
-        不移动车体，因此不会为了观察额外跨台阶或绕路。
-        """
-        if self.carried or self.carried_extra:
-            return False
-        valid = {t["id"] for t in L.TOWERS}
-        targets = [tid for tid in (tower_ids or []) if tid in valid]
-        if not targets:
-            return False
-        lift = 0.45 if raise_camera else 0.0
-        with self.lock:
-            self.scan_lift = lift
-        try:
-            self.get_logger().info(
-                "就地观察：抬升 %.2f m，扫描 %s" % (lift, ",".join(targets)))
-            return self._scan_camera(targets)
-        finally:
-            with self.lock:
-                self.scan_lift = 0.0
 
     def _refresh_props(self, cargo_clearance=True):
         """规划前刷新动态障碍：场上已放置的方块视为不可移动。"""
@@ -527,7 +460,7 @@ class BrLlc(Node):
                 with self.lock:
                     self.pos = [p[0], p[1], p[2]]
                     self.yaw = yaw_i
-                    self.camera_last_change = time.time()
+                    self.camera_last_change = self._now()
                 if ground_fast:
                     time.sleep(0.045)
                 else:
@@ -539,7 +472,7 @@ class BrLlc(Node):
 
     def _opponent_poses(self):
         """缓存对手机器人位置，避免每个子步都查询 Gazebo。"""
-        now = time.time()
+        now = self._now()
         if now - self._opponents_at < 0.25:
             return self._opponents
         self._opponents = {
@@ -555,7 +488,7 @@ class BrLlc(Node):
         最多停 1.5 s。超时后按路权继续，并在一段时间内不再重复等待，
         既避免相撞，也不会出现“你等我、我也等你”的死锁。
         """
-        if time.time() < self._yield_pass_until:
+        if self._now() < self._yield_pass_until:
             return
         started = None
         blocked = None
@@ -566,19 +499,19 @@ class BrLlc(Node):
                  and math.hypot(p[0] - x, p[1] - y) < 0.56), None)
             if near is None:
                 if started is not None:
-                    self.last_progress = time.time()
+                    self.last_progress = self._now()
                     self.get_logger().info(
                         "避让完成：%s 已让开（%.1f s）"
-                        % (blocked, time.time() - started))
+                        % (blocked, self._now() - started))
                 return
             if started is None:
-                started = time.time()
+                started = self._now()
                 blocked = near
                 self.get_logger().info(
                     "与蓝方机器人 %s 距离过近，暂停让行" % near)
-            if time.time() - started >= timeout:
-                self._yield_pass_until = time.time() + 1.5
-                self.last_progress = time.time()
+            if self._now() - started >= timeout:
+                self._yield_pass_until = self._now() + 1.5
+                self.last_progress = self._now()
                 self.get_logger().info(
                     "避让等待超过 %.1f s，按路权继续" % timeout)
                 return
@@ -777,7 +710,7 @@ class BrLlc(Node):
         t = L.TOWER_BY_ID.get(tower_id)
         if t is None:
             return
-        now = time.time()
+        now = self._now()
         mem = self.tower_memory.setdefault(tower_id, {})
         if base_mid is not None:
             mem.update({
@@ -1004,7 +937,7 @@ class BrLlc(Node):
                         "抓起 2 块叠放的塔基/中段：%s + %s"
                         % (self.carried, self.carried_extra))
                     self._tick_obs()
-                    self.last_progress = time.time()
+                    self.last_progress = self._now()
                     return True
                 time.sleep(0.10)
             # 塔基/中段按规则成对供应；单块可能只是 TR 正在移动车头载物。
@@ -1064,7 +997,7 @@ class BrLlc(Node):
         self.get_logger().info("抓起 %s（%s）" % (best, self.carry_type))
         if item != "stone":
             self._tick_obs()
-        self.last_progress = time.time()
+        self.last_progress = self._now()
         return True
 
     def _return_top(self):
@@ -1256,7 +1189,7 @@ class BrLlc(Node):
             top_present=top_present, top_color=top_color)
         # 刚放完的塔在几秒内不接受任何翻转/重放：决策可能用的是放置前
         # 的快照，这条冷却把这类竞态挡在执行层。
-        self.flip_cooldown_until[tower_id] = time.time() + 3.0
+        self.flip_cooldown_until[tower_id] = self._now() + 3.0
         lost = False
         for nm, i, _rl in placed:
             q = self.gz.pose(nm)
@@ -1321,7 +1254,7 @@ class BrLlc(Node):
         with self.lock:
             self.held = []
         self.score += 250
-        self.last_progress = time.time()
+        self.last_progress = self._now()
         self.get_logger().info("★ 五色石已安放到中央基座，+250 分（总分 %d）"
                                % self.score)
         self.pub_prog.publish(String(data=json.dumps({
@@ -1514,7 +1447,7 @@ class BrLlc(Node):
             if parked is not None:
                 ok = self._retrieve_parked_top(parked) and ok
         if ok:
-            self.flip_cooldown_until[tower_id] = time.time() + 15.0
+            self.flip_cooldown_until[tower_id] = self._now() + 15.0
         return ok
 
     # ------------------------------------------------------------ 指令
@@ -1529,13 +1462,13 @@ class BrLlc(Node):
             return
         # HOLD 不算“有进展”：连续 HOLD 才会被判定为空转卡死
         if cmd.get("op") != "HOLD":
-            self.last_progress = time.time()
+            self.last_progress = self._now()
         self.busy = True
         threading.Thread(target=self._run, args=(cmd,), daemon=True).start()
 
     def _run(self, cmd):
         op = cmd.get("op")
-        self.deadline = time.time() + CMD_TIMEOUT
+        self.deadline = self._now() + CMD_TIMEOUT
         self.state = "busy"
         self.op = op
         self.get_logger().info("执行 %s %s" % (
@@ -1584,36 +1517,19 @@ class BrLlc(Node):
             return self._flip_top(
                 str(args.get("tower", "")),
                 str(args.get("target_color", "red")))
-        if op == "BACK_OFF":
-            return self._back_off()
-        if op == "SCAN":
-            return self._scan_camera(args.get("towers") or [])
-        if op == "SCAN_HERE":
-            return self._scan_here(
-                args.get("towers") or [], args.get("raise", True))
         if op == "RETURN_TOP":
             return self._return_top()
         if op == "HOLD":
             seconds = min(15.0, max(0.5, float(args.get("seconds", 1.0))))
-            with self.lock:
-                sx, sy = self.pos[0], self.pos[1]
-            self._rotate_camera_to(math.atan2(
-                L.TRANSFER["y"] - sy, L.TRANSFER["x"] - sx))
             self.get_logger().info("原地等待 %.1f s" % seconds)
-            t_end = time.time() + seconds
-            while time.time() < t_end:
-                if self._transfer_activity_visible():
-                    self.get_logger().info(
-                        "交接区出现物料或 TR，提前结束原地等待")
-                    break
-                time.sleep(0.10)
+            time.sleep(seconds)
             return True
         self.get_logger().warn("不支持的指令：%s" % op)
         return False
 
     # ------------------------------------------------------------ 观测
     def _tick_obs(self):
-        now = time.time()
+        now = self._now()
         if (self.state == "idle" and now - self.last_progress > STALL_SEC
                 and now - self.stall_mark > STALL_SEC
                 and now - self.wall_t0 < TOTAL_TIME):
@@ -1728,7 +1644,7 @@ class BrLlc(Node):
                     tower_blocks[t["id"]].append((z, kind, r33, name))
                     break
 
-        now = time.time()
+        now = self._now()
         self._update_perception_state(
             now, nx, ny, sz, yaw, camera_yaw, tower_blocks)
         towers = []
@@ -2010,7 +1926,7 @@ class BrLlc(Node):
         items = transfer["items"]
         stacks = transfer["stacks"]
 
-        now = time.time()
+        now = self._now()
         smem = self.stone_memory
         stone_visible = bool(
             carried == "stone"
@@ -2092,17 +2008,17 @@ class BrLlc(Node):
                 nearest_tower_dist = tower_dist
         at_tower_stand = bool(near_tower_id and nearest_tower_dist < 1.35)
 
+        match_elapsed = max(0.0, self._now() - self.wall_t0)
         return {
             "schema": "br.obs/v3",
-            "stamp": round(time.time(), 3),
-            "time_left": round(max(0.0, TOTAL_TIME - (time.time()
-                                                      - self.wall_t0)), 1),
+            "stamp": round(self._now(), 3),
+            "sim_now": round(self._now(), 3),
+            "time_left": round(max(0.0, TOTAL_TIME - match_elapsed), 1),
             "match": {
                 "score": self.score,
-                "elapsed_sec": round(min(TOTAL_TIME, time.time()
-                                         - self.wall_t0), 1),
+                "elapsed_sec": round(min(TOTAL_TIME, match_elapsed), 1),
                 "wta_urgency": round(min(1.0, max(
-                    0.0, (time.time() - self.wall_t0) / TOTAL_TIME
+                    0.0, match_elapsed / TOTAL_TIME
                     - 0.35) / 0.65), 3),
             },
             "robot": {"id": self.robot, "team": self.team,

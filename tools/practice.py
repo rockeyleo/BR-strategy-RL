@@ -58,7 +58,7 @@ LESSON = {
 }
 
 
-def record(path, seconds, stop):
+def record(path, seconds, stop, sim_target=None):
     from br_sim.gzutil import GzBridge
     g = GzBridge("br_arena")
     t0 = time.time()
@@ -75,6 +75,13 @@ def record(path, seconds, stop):
                                  or (n.startswith("top_") and n[4:].isdigit()))
                              or n == "stone_ball"}}
                 fh.write(json.dumps(row) + "\n")
+            sim_t = g.sim_time()
+            if (sim_target is not None and sim_t is not None
+                    and sim_t >= sim_target):
+                # 按仿真时间结束对局：Gazebo 的实时倍率会波动，按墙钟
+                # 截断会让同一策略在 100~500 分之间乱跳。
+                stop.set()
+                break
             time.sleep(0.2)
 
 
@@ -88,7 +95,8 @@ def run_episode(i, backend, seconds, noise=0.02, gui=False,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(3)
     stop = threading.Event()
-    th = threading.Thread(target=record, args=(poses, seconds, stop),
+    th = threading.Thread(target=record,
+                          args=(poses, seconds * 1.9, stop, seconds),
                           daemon=True)
     th.start()
     env = os.environ.copy()
@@ -102,7 +110,10 @@ def run_episode(i, backend, seconds, noise=0.02, gui=False,
              "blue_performance_min:=%s" % perf_min,
              "blue_performance_max:=%s" % perf_max],
             cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT)
-        time.sleep(seconds)
+        # 等到仿真时间走满（recorder 会置 stop），墙钟 seconds*1.9 兜底。
+        wall_deadline = time.time() + seconds * 1.9
+        while time.time() < wall_deadline and not stop.is_set():
+            time.sleep(0.2)
         # 先 SIGINT 让 launch/gz 优雅退出，退不掉再强杀
         proc.send_signal(signal.SIGINT)
         try:

@@ -8,7 +8,10 @@ from ..scoring import POINTS, STONE_POINTS
 from . import actions as A
 from .fast_env_const import PUBLIC_L1, TOWER_IDS, TOWER_META
 
-MAX_CAND = 64
+# 合法候选上限：空手时 ≤ 3 移动/等待 + 3 取料 + 10 空手翻顶
+# + 10 塔 × 2 种观察 ≈ 36。取 48 留余量；如果这里截断，推理端
+# （decision.py 的完整候选池）和训练端的候选集合就会不一致。
+MAX_CAND = 48
 
 GLOBAL_DIM = 36
 TOWER_DIM = 24

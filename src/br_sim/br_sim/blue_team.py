@@ -100,6 +100,7 @@ class BlueTeam(Node):
         self.rng = random.Random(seed)
         self.world = self.get_parameter("world").value
         self.gz = GzBridge(self.world)
+        self._wall_t0 = time.time()
 
         lo = float(self.get_parameter("performance_min").value)
         hi = float(self.get_parameter("performance_max").value)
@@ -141,7 +142,9 @@ class BlueTeam(Node):
         self.stone_lost = False
         self.staged = []
         self.plan_seq = 0
-        self.t0 = time.time()
+        # 一局内的调度/超时全部使用仿真时间（见 _now），与对局按仿真
+        # 时间 180 s 截断保持一致；起点记为 0。
+        self.t0 = 0.0
 
         self.lock = threading.Lock()
         self.tr_pos = [L.BLUE_TR_SPAWN["x"], L.BLUE_TR_SPAWN["y"], 0.18]
@@ -186,6 +189,13 @@ class BlueTeam(Node):
         threading.Thread(target=self._loop, daemon=True).start()
 
     # ---------------------------------------------------------------- pose
+    def _now(self):
+        """统一的计时基准：优先仿真时间，未就绪时退回本进程墙钟。"""
+        st = self.gz.sim_time()
+        if st is not None:
+            return st
+        return time.time() - self._wall_t0
+
     def _items(self):
         with self.lock:
             tr = list(self.tr_pos)
@@ -239,7 +249,7 @@ class BlueTeam(Node):
 
     def _event(self, kind, **data):
         payload = {"seed": self.seed, "kind": kind,
-                   "sim_t": round(time.time() - self.t0, 2),
+                   "sim_t": round(self._now() - self.t0, 2),
                    "score": self.score, **data}
         self.get_logger().info("BLUE_EVENT " + json.dumps(
             payload, ensure_ascii=False))
@@ -308,13 +318,13 @@ class BlueTeam(Node):
             if conflict is None:
                 if started is not None:
                     self._event("collision_clear", robot=which,
-                                waited=round(time.time() - started, 2))
+                                waited=round(self._now() - started, 2))
                 return True
             if started is None:
-                started = time.time()
+                started = self._now()
                 self._event("collision_yield", robot=which,
                             other=conflict)
-            if time.time() - started >= timeout:
+            if self._now() - started >= timeout:
                 return False
             time.sleep(0.08)
         return False
@@ -598,7 +608,7 @@ class BlueTeam(Node):
         调度器会在下一步把它们送出去，不会凭空丢失。
         """
         if target is not None and self.unreachable_until.get(
-                target["id"], 0.0) > time.time():
+                target["id"], 0.0) > self._now():
             return None
         poses = self.gz.poses()
         boxes = max(0, min(3, int(boxes)))
@@ -891,7 +901,7 @@ class BlueTeam(Node):
         wx, wy, stand_level, yaw = self._stand_for(target, roles)
         if not self._move_actor("br", wx, wy, stand_level, yaw,
                                 self.br_perf):
-            self.unreachable_until[target["id"]] = time.time() + 8.0
+            self.unreachable_until[target["id"]] = self._now() + 8.0
             self._event("place_unreachable", target=target["id"],
                         item=items[0][0])
             return False
@@ -908,7 +918,7 @@ class BlueTeam(Node):
                         item=items[0][0])
             time.sleep(self.rng.uniform(0.4, 1.2))
             if failures >= 2:
-                self.unreachable_until[target["id"]] = time.time() + 6.0
+                self.unreachable_until[target["id"]] = self._now() + 6.0
             return False
         place_yaw = round(yaw / (math.pi / 2.0)) * (math.pi / 2.0)
         start = [self._carry_pose("br", k, n, r)
@@ -945,7 +955,7 @@ class BlueTeam(Node):
         for t in L.TOWERS:
             if not self._blue_tower_legal(t):
                 continue
-            if self.unreachable_until.get(t["id"], 0.0) > time.time():
+            if self.unreachable_until.get(t["id"], 0.0) > self._now():
                 continue
             height, slots = self._tower_layers(t, poses)
             roles = self._roles_for(height, slots, items)
@@ -1041,7 +1051,7 @@ class BlueTeam(Node):
         payload = {
             "seed": self.seed,
             "seq": self.plan_seq,
-            "t": round(time.time() - self.t0, 2),
+            "t": round(self._now() - self.t0, 2),
             "phase": self.phase,
             "kind": kind,
             "law": self.protection_ever,
@@ -1110,13 +1120,12 @@ class BlueTeam(Node):
         return True
 
     def _loop(self):
-        self.t0 = time.time()
         while rclpy.ok() and not self.gz.poses():
             time.sleep(0.2)
-        self.t0 = time.time()
-        while rclpy.ok() and time.time() - self.t0 < self.horizon:
+        self.t0 = self._now()
+        while rclpy.ok() and self._now() - self.t0 < self.horizon:
             try:
-                now = time.time()
+                now = self._now()
                 elapsed = now - self.t0
                 self.planner.step(now, elapsed)
                 time.sleep(self.profile["scheduler"]["replan_period"])

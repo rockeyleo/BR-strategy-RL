@@ -14,7 +14,7 @@ import math
 
 from . import actions as A
 from .fast_env_const import (
-    BLUE_PRIVATE, PUBLIC_L1, TOWER_IDS, TOWER_META,
+    BLUE_PRIVATE, PUBLIC_L1, TOWER_IDS, TOWER_META, TRANSFER_XY, VANTAGE_XY,
 )
 
 # 决策层 op -> RL 动作类型。SCAN 在训练里等价于逐塔观察，取第一座塔。
@@ -45,13 +45,8 @@ def candidate_to_action(cand):
     args = cand.get("args") or {}
     if op == "GOTO_ZONE":
         zone = str(args.get("zone") or "").upper()
-        return A.Action(A.GOTO_VANTAGE if zone == "VANTAGE"
-                        else A.GOTO_TRANSFER)
-    if op in ("SCAN", "SCAN_HERE"):
-        towers = args.get("towers") or []
-        return A.Action(A.OBSERVE_TOP, towers[0]) if towers else A.Action(A.HOLD)
-    if op == "BACK_OFF":
-        return A.Action(A.HOLD)
+        return {"TRANSFER": A.Action(A.GOTO_TRANSFER),
+                "VANTAGE": A.Action(A.GOTO_VANTAGE)}.get(zone)
     kind = _OP_TO_ACTION.get(op)
     if kind is None:
         return None
@@ -164,16 +159,7 @@ class RosBelief:
         self._at_transfer = bool(transfer.get("at_stand"))
         vantage = zones.get("VANTAGE") or {}
         self._at_vantage = bool(vantage.get("at_stand"))
-        self._transfer_eta = _num(transfer.get("eta_sec"), 8.0)
-        self._vantage_eta = _num(vantage.get("eta_sec"), 8.0)
 
-        self._cand_etas = {}
-        for cand in candidates or []:
-            action = candidate_to_action(cand)
-            if action is None:
-                continue
-            key = (action.kind, action.tower, action.item)
-            self._cand_etas.setdefault(key, _num(cand.get("eta_sec"), 2.0))
 
     # ---------------------------------------------------------- 属性/查询
     @property
@@ -225,21 +211,45 @@ class RosBelief:
         return math.exp(-max(0.0, tower.top_age) / 20.0)
 
     def dist_tower(self, tid):
-        raw = self.by_id.get(tid) or {}
-        eta = raw.get("eta_sec")
-        if eta is None:
+        meta = TOWER_META.get(tid)
+        if meta is None:
             return 5.0
-        # LLC 的 ETA = 2.2 s 固定开销 + 距离 / 1.9 m/s（跨层另加）。
-        return max(0.0, (_num(eta) - 2.2) * 1.9)
+        return math.hypot(self.pos[0] - meta["x"], self.pos[1] - meta["y"])
 
     def dist_transfer(self):
-        return max(0.0, self._transfer_eta - 3.0)
+        return math.hypot(self.pos[0] - TRANSFER_XY[0],
+                          self.pos[1] - TRANSFER_XY[1])
 
     def dist_vantage(self):
-        return max(0.0, self._vantage_eta - 3.0)
+        return math.hypot(self.pos[0] - VANTAGE_XY[0],
+                          self.pos[1] - VANTAGE_XY[1])
 
     def duration(self, action):
-        key = (action.kind, action.tower, action.item)
-        if key in self._cand_etas:
-            return self._cand_etas[key]
-        return 8.0
+        # 与 FastEnv.duration 完全一致：训练/推理必须用同一套耗时模型，
+        # 否则候选的 eta 特征在两边分布不同，Q 值无法直接比较。
+        # 距离一律用几何坐标（obs 里有机器人位姿与固定塔位），
+        # 不再依赖 LLC 的 eta_sec（其速度基准与训练不同）。
+        if action.kind == A.GOTO_TRANSFER:
+            base = 6.5 if self.level == "ground" else 0.75
+            return min(30.0, base + self.dist_transfer() / 1.6)
+        if action.kind == A.GOTO_VANTAGE:
+            return min(30.0, 1.0 + self.dist_vantage() / 1.6)
+        if action.kind == A.PICK:
+            base = 1.25 + self.dist_transfer() / 1.6
+            return min(30.0, base + (0.25 if action.item == "stone" else 0.0))
+        if action.kind == A.PLACE_TOWER:
+            base = 2.5 + self.dist_tower(action.tower) / 1.6
+            return min(30.0, base + (2.0 if TOWER_META[action.tower]["level"]
+                                    == "L2" else 0.0))
+        if action.kind == A.OBSERVE_TOP:
+            return min(30.0, 3.5 + self.dist_tower(action.tower) / 1.6)
+        if action.kind == A.LOOK_TOP:
+            return 2.0
+        if action.kind == A.FLIP_TOP:
+            base = 3.5 + self.dist_tower(action.tower) / 1.6
+            return min(35.0, base + (1.0 if self.carried == "top" else 0.0))
+        if action.kind == A.RETURN_TOP:
+            return min(60.0, 1.0 + self.dist_transfer() / 1.6 + 12.0)
+        if action.kind == A.DELIVER_STONE:
+            return 4.0
+        return 2.0

@@ -9,7 +9,8 @@ RED_PRIVATE = {"L1_SW", "L1_NW"}
 BLUE_PRIVATE = {"L1_SE", "L1_NE"}
 PUBLIC_L1 = {"L1_P_S", "L1_P_N"}
 
-BR_START = (L.BR_TRANSFER_STAND["x"], L.BR_TRANSFER_STAND["y"])
+BR_START = (-4.35, -5.15)   # 与 SDF 中 br_bot 的地面出生点一致
+BR_START_LEVEL = "ground"
 VANTAGE_XY = (L.BR_VANTAGE["x"], L.BR_VANTAGE["y"])
 TRANSFER_XY = (L.TRANSFER["x"], L.TRANSFER["y"])
 

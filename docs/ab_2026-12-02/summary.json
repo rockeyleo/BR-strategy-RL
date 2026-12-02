@@ -1,0 +1,99 @@
+{
+  "date": "2026-12-02",
+  "weights": "runs/aligned_v6/value_policy.npz",
+  "episode_seconds": 180,
+  "backend": "Gazebo (br_sim.launch.py) 真实仿真",
+  "pairs": 6,
+  "heuristic_mean": 471.6666666666667,
+  "value_mean": 615.8333333333334,
+  "per_seed": [
+    {
+      "seed": 410001,
+      "heuristic_runs": [
+        460,
+        280
+      ],
+      "value_runs": [
+        510,
+        570
+      ],
+      "heuristic_mean": 370,
+      "value_mean": 540,
+      "diff_mean": 170
+    },
+    {
+      "seed": 410002,
+      "heuristic_runs": [
+        570,
+        540
+      ],
+      "value_runs": [
+        670,
+        670
+      ],
+      "heuristic_mean": 555,
+      "value_mean": 670,
+      "diff_mean": 115
+    },
+    {
+      "seed": 410003,
+      "heuristic_runs": [
+        500,
+        360
+      ],
+      "value_runs": [
+        570,
+        570
+      ],
+      "heuristic_mean": 430,
+      "value_mean": 570,
+      "diff_mean": 140
+    },
+    {
+      "seed": 410004,
+      "heuristic_runs": [
+        540,
+        540
+      ],
+      "value_runs": [
+        600,
+        730
+      ],
+      "heuristic_mean": 540,
+      "value_mean": 665,
+      "diff_mean": 125
+    },
+    {
+      "seed": 410005,
+      "heuristic_runs": [
+        540,
+        540
+      ],
+      "value_runs": [
+        670,
+        670
+      ],
+      "heuristic_mean": 540,
+      "value_mean": 670,
+      "diff_mean": 130
+    },
+    {
+      "seed": 410006,
+      "heuristic_runs": [
+        500,
+        290
+      ],
+      "value_runs": [
+        570,
+        590
+      ],
+      "heuristic_mean": 395,
+      "value_mean": 580,
+      "diff_mean": 185
+    }
+  ],
+  "mean_diff_paired": 144.16666666666669,
+  "t_stat_paired": 12.86,
+  "value_wins": 6,
+  "value_non_losses": 6
+}

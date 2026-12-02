@@ -27,6 +27,8 @@ from .scoring import POINTS
 from . import layout as L
 
 DECIDE_PERIOD = 1.0
+# value 后端刚被惩罚的动作在候选池里冷却多久（仿真秒）。
+VALUE_BLOCK_SEC = 3.0
 
 
 def next_tier(stack):
@@ -93,7 +95,15 @@ class BrDecision(Node):
         self.last_sig = None
         self.last_pen = 0
         self.hold_streak = 0
-        self.backoff_seen = 0
+        # 同一座塔的翻顶冷却：LLC 偶发把红顶误报为蓝顶时，模型会无限
+        # 重复“翻红→仍报蓝→再翻”，实测单局 125 次空转。10 s 内不重复。
+        self.recent_flip = {}
+        # 刚被惩罚过的动作签名 -> 解禁时间。只用于 value 候选池：
+        # 该后端按 Q 排序，决策层的 utility 降权对它不生效。
+        self.blocked_sigs = {}
+        # 刚因 place_occupied 失败的塔 -> 解禁时间。塔的层高缓存可能过期，
+        # 同一座塔换一个 item 也是同一个错误，所以按塔冷却而不是按签名。
+        self.blocked_towers = {}
         # 放完 L1 塔后优先观察同侧塔顶；过期后仍按观测年龄参与 WTA
         self.pending_scan = None
         self.pending_scan_at = 0.0
@@ -113,6 +123,19 @@ class BrDecision(Node):
             self.obs = json.loads(msg.data)
         except json.JSONDecodeError:
             pass
+
+    def _obs_now(self, obs=None):
+        """冷却/节流的计时基准：用 LLC 观测里的仿真时间，缺失时退回墙钟。"""
+        obs = self.obs if obs is None else obs
+        value = (obs or {}).get("sim_now")
+        if value is None:
+            return time.monotonic()
+        return float(value)
+
+    @staticmethod
+    def _cand_sig(cand):
+        return (cand.get("op"),
+                json.dumps(cand.get("args") or {}, sort_keys=True))
 
     # ------------------------------------------------------------ 候选
     def _eta(self, op, args, obs):
@@ -156,15 +179,6 @@ class BrDecision(Node):
             zinfo = (obs.get("zones") or {}).get(zname) or {}
             return round(min(60.0, float(
                 zinfo.get("eta_sec") or zone.get("eta_sec") or 8.0)), 1)
-        if op == "BACK_OFF":
-            return 1.5
-        if op == "SCAN":
-            count = max(1, len(args.get("towers") or []))
-            return round(0.8 * count + 1.6 * count, 1)
-        if op == "SCAN_HERE":
-            count = max(1, len(args.get("towers") or []))
-            # 每个塔顶稳定确认约 1.5 s + 转台 0.45 s，留一点余量。
-            return round(0.8 * count + 1.6 * count, 1)
         return 2.0
 
     def candidates(self, obs):
@@ -360,7 +374,9 @@ class BrDecision(Node):
                             or t.get("top_color") != "blue"
                             or t.get("top_color_stale")
                             or t.get("top_color_age_sec") is None
-                            or float(t.get("flip_cooldown_sec", 0.0)) > 0.0):
+                            or float(t.get("flip_cooldown_sec", 0.0)) > 0.0
+                            or self._obs_now(obs) - self.recent_flip.get(
+                                t["id"], 0.0) <= 10.0):
                         continue
                     carry_eta = self._eta(
                         "FLIP_TOP",
@@ -381,16 +397,6 @@ class BrDecision(Node):
                          "carry": True},
                         success_probability=0.68,
                         score_value=POINTS[t["level"]]["top"])
-            contact_count = int(by_tag.get("carry_contact", 0))
-            if (obs["robot"].get("carried_count", 0)
-                    and contact_count > self.backoff_seen):
-                # 每次新的接触只救一次。累计计数若直接当效用，BACK_OFF
-                # 会永远压过其它候选（实测连续 84 次，BR 原地到终场）。
-                self.backoff_seen = contact_count
-                add("BACK_OFF",
-                    "Recover from carry contact by lifting the front payload "
-                    "and backing away 0.45 m before re-planning.",
-                    45.0 + min(20.0, float(contact_count)))
             if not out:
                 # 手里拿着块，但所有“已知”的塔都满了/不需要这一层。
                 # 这不等于场上真的没地方放：BR 的存在性感知只有
@@ -462,11 +468,28 @@ class BrDecision(Node):
                 "(protection law is satisfied; unlocks the 250-point goal, "
                 "the single highest reward of the match).",
                 120.0 - demote, {"item": "stone"})
+            # 五色石先到先得：一旦它在交接区且保护法满足，就必须立刻
+            # 取走。留出送石所需的 ~27 s，之后不再给其它候选。
+            stone_only = [c for c in out
+                          if c["op"] == "PICK"
+                          and (c.get("args") or {}).get("item") == "stone"]
+            if stone_only and float(obs.get("time_left") or 0.0) > 35.0:
+                return stone_only
 
         # 交接区已有 BR 能取的有效物料时，不允许为了扫描塔顶而离开。
         # 先把当前物料取走，再重新估计 TR 的下一趟时间。
         if any(c["op"] == "PICK" for c in out):
             return out
+
+        # 与训练环境 FastEnv.legal_actions 对齐：空手时“回交接区取料 /
+        # 去观察点重扫”始终是合法候选。决策层若不给这两个移动候选，
+        # 模型学到的“空手就回传区”在实机上无法执行，会在塔边或背对
+        # 交接区时反复 HOLD，整局断料断石（VALUE 410001/410002 实测）。
+        if not zone.get("at_stand", False):
+            add("GOTO_ZONE",
+                "Drive back to the L1 transfer stand to pick the next block "
+                "or the sacred stone; picking is only possible at the stand.",
+                5.0, {"zone": "TRANSFER"})
 
         timing = obs.get("timing") or {}
         wait = float(timing.get("estimated_wait_sec") or 0.0)
@@ -537,7 +560,9 @@ class BrDecision(Node):
             if (not t.get("hostile") and top_known and top_present
                     and t.get("top_color") == "blue" and not stale
                     and age is not None
-                    and float(t.get("flip_cooldown_sec", 0.0)) <= 0.0):
+                    and float(t.get("flip_cooldown_sec", 0.0)) <= 0.0
+                    and self._obs_now(obs) - self.recent_flip.get(
+                        t["id"], 0.0) > 10.0):
                 flip_eta = self._eta(
                     "FLIP_TOP",
                     {"tower": t["id"], "target_color": "red"}, obs)
@@ -554,10 +579,9 @@ class BrDecision(Node):
             # 刚放完 +80 分紧接着又自己翻掉）。只保留蓝顶翻红的抢塔候选。
 
         # 空闲且交接区暂无料可取时，可以反复“就地观察”，不再固定等 20 s。
-        # 对每个观测组，按最久没更新的塔排序生成一次扫描；是否值得扫交给
-        # WTA 效用：观测年龄压力越大、可复检的塔越多，信息收益越高；
-        # 扫描耗时（3.8 s/塔）由 add() 按 eta 直接扣分。刚扫过的组额外
-        # 扣一点近期惩罚，避免同一组连扫，但不会挡住更久的观测补扫。
+        # 对每个观测组，按最久没更新的塔排序；camera_reachable 的塔用
+        # LOOK_AT_TOP（原地转云台、不移动车体），与 Gazebo 语义一致。
+        # 循环 A 已经生成过同塔 LOOK 候选时不再重复添加。
         if carried in (None, "", "none") and not items_waiting:
             previous = self.last_scan_group
             for group_id, ids in L.SCAN_GROUPS.items():
@@ -573,33 +597,35 @@ class BrDecision(Node):
                 if not members:
                     continue
                 members.sort(key=lambda t: -top_observation_age(t))
-                targets = [t["id"] for t in members[:3]]
-                eta = self._eta("SCAN_HERE", {"towers": targets}, obs)
-                # 交接区马上来料时先别扫；确实看不到交接区时照扫，
-                # 到达的 TR 会等 BR 回来。
-                if wait < eta + 5.0 and zone["visible"]:
-                    continue
-                pressure = max(
-                    top_observation_pressure(t) for t in members[:3])
-                util = 22.0 + 26.0 * pressure + 5.0 * len(targets)
-                if any(t.get("top_color") == "blue" for t in members[:3]):
-                    # 蓝顶塔补看后可能立刻转成“翻顶抢塔”，信息更值钱。
-                    util += 4.0
-                if (self.pending_scan in ids
-                        and time.monotonic() - self.pending_scan_at <= 15.0):
-                    # 刚在这侧放完塔：优先看完同侧这几个塔顶再走。
-                    util += 6.0
-                if previous and previous[0] == group_id:
-                    util -= max(
-                        0.0, 8.0 - (time.monotonic() - previous[1]))
-                add("SCAN_HERE",
-                    "Stay in place, raise the sensor and pan the top camera "
-                    "over towers %s, whose top observations are the oldest "
-                    "(age-based recheck, no fixed cooldown). Scanning cost is "
-                    "already charged in this utility. Then return to the "
-                    "transfer zone if the TR has arrived."
-                    % ",".join(targets),
-                    util, {"towers": targets, "raise": True})
+                for member in members[:3]:
+                    tid = member["id"]
+                    if any(c["op"] == "LOOK_AT_TOP"
+                           and (c.get("args") or {}).get("tower") == tid
+                           for c in out):
+                        continue
+                    eta = self._eta("LOOK_AT_TOP", {"tower": tid}, obs)
+                    # 交接区马上来料时先别扫；确实看不到交接区时照扫，
+                    # 到达的 TR 会等 BR 回来。
+                    if wait < eta + 5.0 and zone["visible"]:
+                        continue
+                    util = 22.0 + 26.0 * top_observation_pressure(member)
+                    if member.get("top_color") == "blue":
+                        # 蓝顶塔补看后可能立刻转成“翻顶抢塔”，信息更值钱。
+                        util += 4.0
+                    if (self.pending_scan in ids
+                            and self._obs_now(obs) - self.pending_scan_at
+                            <= 15.0):
+                        # 刚在这侧放完塔：优先看完同侧塔顶再走。
+                        util += 6.0
+                    if previous and previous[0] == group_id:
+                        util -= max(
+                            0.0, 8.0 - (self._obs_now(obs) - previous[1]))
+                    add("LOOK_AT_TOP",
+                        "Stay in place, rotate the camera to tower %s and "
+                        "confirm its top. No body movement; the same "
+                        "single-tower look the RL policy is trained on."
+                        % tid,
+                        util, {"tower": tid})
 
         if any(c["op"] in ("OBSERVE_TOP", "LOOK_AT_TOP", "FLIP_TOP")
                for c in out):
@@ -739,7 +765,7 @@ class BrDecision(Node):
         robot = self.obs["robot"]
         if robot["state"] != "idle":
             return
-        now = time.monotonic()
+        now = self._obs_now()
         if now - self.last_t < self.period:
             return
         self.deciding = True
@@ -766,11 +792,25 @@ class BrDecision(Node):
                  == "TRANSFER"), None)
             if climb is not None:
                 cands = [climb]
+        use_value = self.backend.name == "value"
+        # 连续两次 HOLD 后不再允许原地等（value 后端也要遵守）：真实对局
+        # 里曾出现“唯一候选是 LOOK、但 Q(LOOK)<Q(HOLD)”导致 90s HOLD 死循环；
+        # 这条规则保证还有别的动作时一定先做别的。
         if self.hold_streak >= 2:
             non_hold = [c for c in cands if c["op"] != "HOLD"]
             if non_hold:
                 cands = non_hold
         pen_total = (obs.get("penalty") or {}).get("total", 0)
+        if self.last_sig and pen_total - self.last_pen > 0:
+            until = self._obs_now() + VALUE_BLOCK_SEC
+            self.blocked_sigs[self.last_sig] = until
+            if self.last_sig[0] == "PLACE_TOWER":
+                try:
+                    tgt = json.loads(self.last_sig[1]).get("tower")
+                except (TypeError, ValueError):
+                    tgt = None
+                if tgt:
+                    self.blocked_towers[tgt] = until
         real = [c for c in cands if c["op"] != "HOLD"]
         pick_candidates = [c for c in cands if c["op"] == "PICK"]
         has_observation = any(
@@ -836,6 +876,26 @@ class BrDecision(Node):
             if len(wide) > len(pool):
                 pool = wide
                 pool_mode = "wide"
+        if use_value:
+            # 决策层只做合法性/硬规则过滤，排序完全交给 value 的 argmax Q。
+            # value 不使用 utility，所以“上次动作刚失败”的降权对它无效，
+            # 会把同一动作重试十几次（实测单局 20+ 次 fail:PICK）。
+            # 这里只对刚罚过的同一签名候选做短冷却，其余候选照常交给模型。
+            now_sig = self._obs_now()
+            self.blocked_sigs = {k: v for k, v in self.blocked_sigs.items()
+                                 if v > now_sig}
+            self.blocked_towers = {k: v for k, v in self.blocked_towers.items()
+                                   if v > now_sig}
+            pool = [
+                c for c in cands
+                if self.blocked_sigs.get(self._cand_sig(c), 0.0) <= now_sig
+                and not (c.get("op") == "PLACE_TOWER"
+                         and self.blocked_towers.get(
+                             (c.get("args") or {}).get("tower"), 0.0)
+                         > now_sig)]
+            if not pool:
+                pool = list(cands)
+            pool_mode = "value_full"
         for i, c in enumerate(pool):
             c["id"] = "c%d" % i
         pen_delta = pen_total - self.last_pen
@@ -878,7 +938,7 @@ class BrDecision(Node):
         # LAYA 推理可能耗时数秒；节流时间必须记录“推理完成”的时刻，
         # 而不是 tick 开始时刻，否则旧时间戳会让下一次 timer 立刻重复
         # 发布同一个指令。
-        self.last_t = time.monotonic()
+        self.last_t = self._obs_now()
         self.last_pen = pen_total
         # 记录“刚放完 L1 塔”，下一次决策先顺路去固定观测点扫塔顶
         if chosen["op"] == "PLACE_TOWER":
@@ -887,16 +947,17 @@ class BrDecision(Node):
                           if t["id"] == tower_id), None)
             if tower is not None and tower.get("level") == "L1":
                 self.pending_scan = tower_id
-                self.pending_scan_at = time.monotonic()
+                self.pending_scan_at = self._obs_now()
             else:
                 self.pending_scan = None
-        elif chosen["op"] == "SCAN_HERE":
+        elif chosen["op"] in ("OBSERVE_TOP", "LOOK_AT_TOP"):
             self.pending_scan = None
-            scanned = chosen["args"].get("towers") or []
+            tid = chosen["args"].get("tower")
             group_id = next(
-                (gid for gid, ids in L.SCAN_GROUPS.items()
-                 if any(tid in ids for tid in scanned)), None)
-            self.last_scan_group = (group_id, time.monotonic())
+                (gid for gid, ids in L.SCAN_GROUPS.items() if tid in ids), None)
+            self.last_scan_group = (group_id, self._obs_now())
+        if chosen["op"] == "FLIP_TOP":
+            self.recent_flip[chosen["args"].get("tower")] = self._obs_now()
         self.last_sig = (chosen["op"], json.dumps(chosen["args"], sort_keys=True))
         self.cmd_id += 1
         msg = {

@@ -54,6 +54,7 @@ class TrActor(Node):
         self.world = self.get_parameter("world").value
         self.robot = self.get_parameter("robot").value
         self.gz = GzBridge(self.world)
+        self._wall_t0 = time.time()
 
         self.lock = threading.Lock()
         self.pos = [L.TR_SPAWN["x"], L.TR_SPAWN["y"], 0.0]
@@ -80,6 +81,13 @@ class TrActor(Node):
             % (self.pos[0], self.pos[1]))
 
     # ------------------------------------------------------------ 操作手
+    def _now(self):
+        """统一的节奏/超时基准：优先仿真时间，未就绪时退回本进程墙钟。"""
+        st = self.gz.sim_time()
+        if st is not None:
+            return st
+        return time.time() - self._wall_t0
+
     def _on_operator(self, msg):
         val = msg.data.strip().upper()
         if val in ("GO", "HOLD", "YIELD"):
@@ -246,8 +254,8 @@ class TrActor(Node):
             self._set(nx, ny, z)
         elif elevated:
             self.get_logger().info("坡顶/传递区让行：原地等待 BR 通过")
-        t0 = time.time()
-        while rclpy.ok() and self._br_near() and time.time() - t0 < 15.0:
+        t0 = self._now()
+        while rclpy.ok() and self._br_near() and self._now() - t0 < 15.0:
             if self.operator == "GO":
                 pass
             time.sleep(0.2)
@@ -265,12 +273,12 @@ class TrActor(Node):
     def wait_clear(self):
         if not self.started:
             time.sleep(GUARD_SEC)
-        t0 = time.time()
+        t0 = self._now()
         while rclpy.ok():
             self._gate()
             if self.ramp_clear():
                 return True
-            if time.time() - t0 > CLEAR_TIMEOUT:
+            if self._now() - t0 > CLEAR_TIMEOUT:
                 self._penalize("tr_deadlock")
                 self.get_logger().warn("坡道等待超时，退回启动区等待操作手")
                 self._move_to(L.TR_SPAWN["x"], L.TR_SPAWN["y"], "ground")
@@ -501,7 +509,7 @@ class TrActor(Node):
             self.slot_wait_since = None
             return free[0]
         # 两个摞位都被占（且 BR 已到位却在忙）：记一次供料链死锁。
-        now = time.time()
+        now = self._now()
         if self.slot_wait_since is None:
             self.slot_wait_since = now
         elif now - self.slot_wait_since > 30.0:
@@ -626,6 +634,27 @@ class TrActor(Node):
             need += max(0, 2 - n)
         return need
 
+    def _need_top(self):
+        """红方可用塔里已有两层、但没有塔顶的，优先补 top 封顶。"""
+        poses = self.gz.poses()
+        for t in L.TOWERS:
+            if t["level"] == "L1" and t["x"] > 0:
+                continue
+            n_blocks = 0
+            has_top = False
+            for name, p in poses.items():
+                if not L.is_game_block(name):
+                    continue
+                if math.hypot(p[0] - t["x"], p[1] - t["y"]) >= 0.32:
+                    continue
+                if L.is_top_block(name):
+                    has_top = True
+                else:
+                    n_blocks += 1
+            if n_blocks >= 2 and not has_top:
+                return True
+        return False
+
     def _supply(self):
         return "blocks" if self._deficit() > 0 else "top"
 
@@ -660,16 +689,18 @@ class TrActor(Node):
         return True
 
     def trip_top(self):
+        # 先确认有空摞位再抓块：否则会把天空块攥在手里，之后每一轮
+        # 都卡在“没有空摞位”，既放不下也改不回去送塔基。
+        slot = self.free_slot()
+        if slot is None:
+            self.get_logger().warn("没有空摞位放天空块")
+            return False
         top = None
         if not self.carried:
             top = self.free_top()
             if top is None:
                 self.get_logger().warn("地面第一公共区没有可用的天空块")
                 return False
-        slot = self.free_slot()
-        if slot is None:
-            self.get_logger().warn("没有空摞位放天空块")
-            return False
         if top is not None:
             # 塔顶初始侧躺；搬正 0 姿态即让模型的红色端面朝上。
             roll = 0.0
@@ -823,14 +854,23 @@ class TrActor(Node):
         self.get_logger().info(
             "TR 开局供料完成：保护法未满足前继续补料，满足后再取五色石")
         supply_index = 0
+        next_stone_try = 0.0
         while rclpy.ok() and not stone_done:
             self._gate()
-            if self._law_ok():
-                stone_done = self.run_step("stone")
-                continue
-            # 保护法还差塔：继续按“塔基/中段 → 天空块”补料，让 BR
-            # 把第三座塔建完；不能干等，否则整局空转到终场。
-            kind = "blocks" if supply_index % 2 == 0 else "top"
+            if self._law_ok() and self._now() >= next_stone_try:
+                # 五色石可能已被蓝方取走/送走，trip_stone 会静默失败；
+                # 不能一直死等石头，失败后继续补料，隔 8s 再试。
+                next_stone_try = self._now() + 8.0
+                if self.run_step("stone"):
+                    stone_done = True
+                    continue
+            # 保护法还差塔：有“已有两层、缺塔顶”的塔就优先送 top 封顶；
+            # 否则按缺口补塔基/中段。固定交替会在还缺塔基时跑去跑 80s+
+            # 的天空块长征，交接区直接断料。
+            if self._need_top():
+                kind = "top"
+            else:
+                kind = "blocks" if self._deficit() > 0 else "top"
             if self.run_step(kind):
                 supply_index += 1
             else:

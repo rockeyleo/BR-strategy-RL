@@ -41,28 +41,6 @@ class Traj:
         self.dones = []
 
 
-def _pad(cands):
-    n = len(cands)
-    out = np.zeros((MAX_CAND, CAND_DIM), dtype=np.float32)
-    out[:n] = cands
-    mask = np.zeros(MAX_CAND, dtype=bool)
-    mask[:n] = True
-    return out, mask
-
-
-def act(env, policy, device, deterministic=False):
-    """单环境贪心/采样，供 eval.py 与周期评估复用。"""
-    actions, state, cands_pad, mask = observe(env)
-    with torch.no_grad():
-        idx, logp, value = policy.act(
-            torch.as_tensor(state, device=device),
-            torch.as_tensor(cands_pad, device=device),
-            torch.as_tensor(mask, device=device),
-            deterministic=deterministic,
-        )
-    return actions[idx], state, cands_pad, mask, idx, logp, value
-
-
 def episode_row(env, ret, style=None, seed=None):
     """一局结束时的明细，训练/评估/单独评估共用同一字段名。"""
     return {
@@ -83,24 +61,51 @@ def episode_row(env, ret, style=None, seed=None):
 
 
 def evaluate(policy, device, horizon, styles, episodes, seed):
-    """贪心跑固定种子的小评估集。
+    """贪心跑固定种子的小评估集（多局并批推进）。
 
     返回值里 `rows` 是逐局明细（写入 episodes.jsonl 用），其余是聚合值。
+    多局在同一批里推进，策略只做一次批量前向，评估耗时随局数亚线性增长，
+    避免周期评估把训练主循环卡住。
     """
-    rows = []
-    for s_idx, style in enumerate(styles):
-        for ep in range(episodes):
-            ep_seed = seed + s_idx * 1000 + ep
-            env = FastEnv(horizon=horizon, seed=ep_seed, style=style)
-            ret = 0.0
-            while not env.done:
-                action = act(env, policy, device, deterministic=True)[0]
-                _s, reward, _done, _info = env.step(action)
-                ret += float(reward)
-            rows.append(episode_row(env, ret, style=style, seed=ep_seed))
-    if not rows:
+    jobs = [(style, seed + s_idx * 1000 + ep)
+            for s_idx, style in enumerate(styles)
+            for ep in range(episodes)]
+    if not jobs:
         return {"red": 0.0, "blue": 0.0, "win": 0.0,
                 "law": 0.0, "stone": 0.0, "rows": []}
+    envs = [FastEnv(horizon=horizon, seed=job_seed, style=job_style)
+            for job_style, job_seed in jobs]
+    rets = [0.0] * len(envs)
+    rows = [None] * len(envs)
+    active = list(range(len(envs)))
+    while active:
+        states = np.zeros((len(active), STATE_DIM), dtype=np.float32)
+        cands = np.zeros((len(active), MAX_CAND, CAND_DIM), dtype=np.float32)
+        masks = np.zeros((len(active), MAX_CAND), dtype=bool)
+        cand_actions = []
+        for k, i in enumerate(active):
+            acts, state, cand, mask = observe(envs[i])
+            states[k] = state
+            cands[k] = cand
+            masks[k] = mask
+            cand_actions.append(acts)
+        with torch.no_grad():
+            idx = policy.act_batch(
+                torch.as_tensor(states, device=device),
+                torch.as_tensor(cands, device=device),
+                torch.as_tensor(masks, device=device),
+                deterministic=True)[0].cpu().numpy()
+        still = []
+        for k, i in enumerate(active):
+            action = cand_actions[k][int(idx[k])]
+            _s, reward, done, _info = envs[i].step(action)
+            rets[i] += float(reward)
+            if done:
+                rows[i] = episode_row(envs[i], rets[i],
+                                      style=jobs[i][0], seed=jobs[i][1])
+            else:
+                still.append(i)
+        active = still
     return {
         "red": float(np.mean([r["red"] for r in rows])),
         "blue": float(np.mean([r["blue"] for r in rows])),
@@ -171,6 +176,15 @@ def _parse_styles(raw):
     return styles or list(BLUE_STYLES)
 
 
+def _resolve_workers(raw, envs):
+    """`--workers auto`：按 CPU 核数分一半给仿真，至少 2 个进程。"""
+    text = str(raw).strip().lower()
+    if text in ("auto", "-1"):
+        cores = os.cpu_count() or 4
+        return max(1, min(int(envs), max(2, cores // 2)))
+    return int(raw)
+
+
 def _resolve_device(raw):
     if raw and raw != "auto":
         return torch.device(raw)
@@ -194,8 +208,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=200000)
     ap.add_argument("--envs", type=int, default=16)
-    ap.add_argument("--workers", type=int, default=0,
-                    help="仿真子进程数；0 表示进程内串行推进")
+    ap.add_argument("--workers", default="0",
+                    help="仿真子进程数；0 表示进程内串行推进，auto 按核数自动")
     ap.add_argument("--horizon", type=float, default=180.0)
     ap.add_argument("--rollout", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=4)
@@ -239,6 +253,13 @@ def main():
     torch.manual_seed(args.seed)
     device = _resolve_device(args.device)
     styles = _parse_styles(args.style)
+    args.workers = _resolve_workers(args.workers, args.envs)
+    cores = os.cpu_count() or 4
+    if device.type == "cuda":
+        # 主进程只做推理/PPO，仿真进程才是 CPU 大户；限制线程数防止抢核。
+        torch.set_num_threads(min(8, cores))
+    elif args.workers > 1:
+        torch.set_num_threads(max(1, cores - args.workers))
 
     checkpoint = None
     if args.resume:

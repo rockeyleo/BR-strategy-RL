@@ -93,21 +93,51 @@ def generate_launch_description():
             default_value=os.path.expanduser("~/.ros/br_lessons.json")),
     ]
 
-    gz = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(
-            get_package_share_directory("ros_gz_sim"),
-            "launch", "gz_sim.launch.py")),
-        launch_arguments={
-            "gz_args": [world, PythonExpression([
-                "' -r' if '", gui, "' == 'true' else ' -s -r'"])],
-        }.items(),
-    )
+    def _share(name):
+        try:
+            return get_package_share_directory(name)
+        except Exception:
+            return None
 
-    bridge = Node(
-        package="ros_gz_bridge", executable="parameter_bridge",
-        parameters=[{"config_file": bridge_cfg}],
-        output="screen",
-    )
+    ros_gz_sim = _share("ros_gz_sim")
+    ros_gz_bridge = _share("ros_gz_bridge")
+
+    if ros_gz_sim:
+        gz = [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(
+                ros_gz_sim, "launch", "gz_sim.launch.py")),
+            launch_arguments={
+                "gz_args": [world, PythonExpression([
+                    "' -r' if '", gui, "' == 'true' else ' -s -r'"])],
+            }.items(),
+        )]
+    else:
+        # 只有 Gazebo Harmonic、没有 ros_gz_sim 时直接起 gz 服务端。
+        # 本工程的节点全部走 gz transport，不依赖 ros_gz 的 ROS 话题。
+        gz = [
+            ExecuteProcess(
+                cmd=["gz", "sim", "-s", "-r", world],
+                output="screen",
+                condition=IfCondition(PythonExpression([
+                    "'", gui, "' != 'true'"])),
+            ),
+            ExecuteProcess(
+                cmd=["gz", "sim", "-r", world],
+                output="screen",
+                condition=IfCondition(PythonExpression([
+                    "'", gui, "' == 'true'"])),
+            ),
+        ]
+
+    if ros_gz_bridge:
+        bridge = [Node(
+            package="ros_gz_bridge", executable="parameter_bridge",
+            parameters=[{"config_file": bridge_cfg}],
+            output="screen",
+        )]
+    else:
+        # /odom、/cmd_vel 只给未被使用的差速插件，缺桥不影响对局。
+        bridge = []
 
     robot = [{"robot": "br"}, {"world": "br_arena"}]
     launch_root = os.path.dirname(os.path.dirname(os.path.dirname(
@@ -120,8 +150,7 @@ def generate_launch_description():
         replay_path = os.path.join(launch_root, "tools", "replay_server.py")
     results_root = os.path.join(root or launch_root, "results")
 
-    return LaunchDescription(args + [
-        gz, bridge,
+    return LaunchDescription(args + gz + bridge + [
         ExecuteProcess(
             cmd=[sys.executable, webview_path, "--port", webview_port],
             output="screen",

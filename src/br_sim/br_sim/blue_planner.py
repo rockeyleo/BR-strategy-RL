@@ -409,7 +409,7 @@ class BluePlanner:
             return None
         lam = 1.0 + team.profile["scheduler"]["lambda_end"] * (
             elapsed / max(1.0, team.horizon)) ** 2
-        now = time.time()
+        now = team._now()
         best = None
         best_u = -1e18
         for action in actions:
@@ -503,7 +503,7 @@ class BluePlanner:
             staged=len(team.staged))
         if kind == "STONE":
             if not team._try_stone():
-                team.stone_due = time.time() + 5.0
+                team.stone_due = team._now() + 5.0
             return
         if kind == "FLIP":
             team._attack_once(elapsed)

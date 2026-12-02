@@ -10,7 +10,7 @@
 其中 obs 是整批定长数组，terms 是 [(全局环境下标, 终局指标), ...]。
 
 注意：候选动作列表在观测时缓存，step 只传下标，避免每步在进程间搬运
-`Action` 对象；进程间只传定长特征数组。
+`Action` 对象；观测写进共享内存，跨进程只回传奖励/终局这类小对象。
 """
 
 import multiprocessing as mp
@@ -59,6 +59,27 @@ def observe_batch(envs):
     return {"states": states, "cands": cands, "masks": masks}, actions
 
 
+def observe_into(env, state_row, cand_row, mask_row):
+    """把观测直接写进预分配行（共享内存），避免每步重建数组。"""
+    actions = env.legal_actions()
+    if len(actions) > MAX_CAND:
+        actions = actions[:MAX_CAND]
+    state_row[:] = encode_state(env, env.horizon)
+    cands = encode_candidates(env, actions, env.horizon)
+    n = len(cands)
+    cand_row[:n] = cands
+    if n < MAX_CAND:
+        cand_row[n:] = 0.0
+    mask_row[:n] = True
+    mask_row[n:] = False
+    return actions
+
+
+def observe_batch_into(envs, states, cands, masks):
+    return [observe_into(env, states[i], cands[i], masks[i])
+            for i, env in enumerate(envs)]
+
+
 def _terminal_metrics(env):
     return {
         "red": env.red_score,
@@ -72,13 +93,6 @@ def _terminal_metrics(env):
         "style": env._style,
         "sim_time": round(env.t, 2),
         "steps": env.steps,
-    }
-
-
-def _cat_obs(obs_list):
-    return {
-        key: np.concatenate([o[key] for o in obs_list], axis=0)
-        for key in ("states", "cands", "masks")
     }
 
 
@@ -126,13 +140,25 @@ class LocalGroup:
 
 
 def _worker_main(conn, cfg):
-    """子进程：独占一组环境，收到下标就推进，返回下一批定长观测。"""
+    """子进程：独占一组环境，收到下标就推进，返回下一批定长观测。
+
+    观测直接写进父进程分配的共享内存，跨进程只回传奖励/终局等小对象，
+    避免每步序列化（states, cands, masks）这一兆级数组。
+    """
     styles = cfg["styles"]
+    n = cfg["envs"]
+    offset = cfg["offset"]
     envs = [
         FastEnv(horizon=cfg["horizon"], seed=cfg["seed"] + i * 997,
                 style=styles[i % len(styles)])
-        for i in range(cfg["envs"])
+        for i in range(n)
     ]
+    states = np.frombuffer(cfg["states"], dtype=np.float32).reshape(
+        -1, STATE_DIM)[offset:offset + n]
+    cands = np.frombuffer(cfg["cands"], dtype=np.float32).reshape(
+        -1, MAX_CAND, CAND_DIM)[offset:offset + n]
+    masks = np.frombuffer(cfg["masks"], dtype=np.bool_).reshape(
+        -1, MAX_CAND)[offset:offset + n]
     rng = np.random.default_rng(cfg["seed"] + 7919)
     actions = None
     try:
@@ -144,12 +170,12 @@ def _worker_main(conn, cfg):
                 for env in envs:
                     env.reset(seed=int(rng.integers(0, 2 ** 31 - 1)),
                               style=_pick_style(rng, styles))
-                obs, actions = observe_batch(envs)
-                conn.send(obs)
+                actions = observe_batch_into(envs, states, cands, masks)
+                conn.send(None)
                 continue
 
-            rewards = np.zeros(len(envs), dtype=np.float32)
-            dones = np.zeros(len(envs), dtype=np.float32)
+            rewards = np.zeros(n, dtype=np.float32)
+            dones = np.zeros(n, dtype=np.float32)
             terms = []
             for i, env in enumerate(envs):
                 action = actions[i][int(cmd[i])]
@@ -160,8 +186,8 @@ def _worker_main(conn, cfg):
                     terms.append((i, _terminal_metrics(env)))
                     env.reset(seed=int(rng.integers(0, 2 ** 31 - 1)),
                               style=_pick_style(rng, styles))
-            obs, actions = observe_batch(envs)
-            conn.send((obs, rewards, dones, terms))
+            actions = observe_batch_into(envs, states, cands, masks)
+            conn.send((rewards, dones, terms))
     except (EOFError, KeyboardInterrupt):
         pass
     finally:
@@ -169,7 +195,7 @@ def _worker_main(conn, cfg):
 
 
 class ProcessGroup:
-    """多进程并行环境组；跨进程只传定长数组与下标。"""
+    """多进程并行环境组；观测走共享内存，跨进程只传下标与小对象。"""
 
     def __init__(self, total_envs, workers, horizon, styles, seed=0):
         workers = max(1, min(int(workers), int(total_envs)))
@@ -179,7 +205,17 @@ class ProcessGroup:
         self.sizes = []
         self.offsets = []
         ctx = mp.get_context("spawn")
-        base, rem = divmod(int(total_envs), workers)
+        total_envs = int(total_envs)
+        state_buf = ctx.RawArray("f", total_envs * STATE_DIM)
+        cand_buf = ctx.RawArray("f", total_envs * MAX_CAND * CAND_DIM)
+        mask_buf = ctx.RawArray("b", total_envs * MAX_CAND)
+        self._states = np.frombuffer(state_buf, dtype=np.float32).reshape(
+            total_envs, STATE_DIM)
+        self._cands = np.frombuffer(cand_buf, dtype=np.float32).reshape(
+            total_envs, MAX_CAND, CAND_DIM)
+        self._masks = np.frombuffer(mask_buf, dtype=np.bool_).reshape(
+            total_envs, MAX_CAND)
+        base, rem = divmod(total_envs, workers)
         offset = 0
         for w in range(workers):
             n = base + (1 if w < rem else 0)
@@ -188,9 +224,13 @@ class ProcessGroup:
             parent, child = ctx.Pipe()
             cfg = {
                 "envs": n,
+                "offset": offset,
                 "horizon": float(horizon),
                 "styles": self.styles,
                 "seed": int(seed) + w * 100003 + offset,
+                "states": state_buf,
+                "cands": cand_buf,
+                "masks": mask_buf,
             }
             proc = ctx.Process(target=_worker_main, args=(child, cfg),
                                daemon=True)
@@ -201,14 +241,21 @@ class ProcessGroup:
             self.sizes.append(n)
             self.offsets.append(offset)
             offset += n
-        self.n_envs = int(total_envs)
+        self.n_envs = total_envs
         self._obs = None
+
+    def _snapshot(self):
+        """共享内存 → 本步独占数组，保持与旧接口相同的生命周期语义。"""
+        return {"states": self._states.copy(),
+                "cands": self._cands.copy(),
+                "masks": self._masks.copy()}
 
     def reset(self):
         for conn in self.conns:
             conn.send("reset")
-        obs_list = [conn.recv() for conn in self.conns]
-        self._obs = _cat_obs(obs_list)
+        for conn in self.conns:
+            conn.recv()
+        self._obs = self._snapshot()
         return self._obs, []
 
     def step(self, indices):
@@ -219,14 +266,12 @@ class ProcessGroup:
         rewards = []
         dones = []
         terms = []
-        obs_list = []
         for conn, offset in zip(self.conns, self.offsets):
-            obs, reward, done, term = conn.recv()
-            obs_list.append(obs)
+            reward, done, term = conn.recv()
             rewards.append(reward)
             dones.append(done)
             terms.extend([(i + offset, m) for i, m in term])
-        self._obs = _cat_obs(obs_list)
+        self._obs = self._snapshot()
         return (self._obs, np.concatenate(rewards), np.concatenate(dones),
                 terms)
 
